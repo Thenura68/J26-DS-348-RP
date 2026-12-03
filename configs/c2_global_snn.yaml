@@ -1,15 +1,39 @@
-# Component 2 — Global SNN Model (owner: Wickramaarachchi W.A.R.J)
 
 backbone:
-  neuron: lif
-  out_features: 256               # fixed by the interface contract
-  reservoir_size: null            # to be decided
-  intrinsic_plasticity: true
-  stdp: true
+  neuron: alif
+  ablation_mode: null              
+  out_features: 256                
+  reservoir_size: 128
+  spectral_radius: 0.95
+  dt_ms: 4.0                       # 250 Hz time resolution
+  gamma: 10.0                      # SuperSpike surrogate steepness
+  n_classes: 2                     
+  intrinsic_plasticity:
+    enabled: true
+    target_hz_min: 10.0
+    target_hz_max: 35.0
+    eta_ip: 0.005
+  stdp:
+    enabled: true
+    tau_pre_ms: 20.0
+    tau_post_ms: 20.0
+    a_plus: 0.01
+    a_minus: 0.012
+    lr_stdp: 0.005
+    lateral_inhibition: 0.5
 
 training:
   method: surrogate_gradient
-  surrogate: atan
-  max_epochs: null
-  lr: null
-  datasets: [modma]               # later: mumtaz, tdbrain
+  surrogate: superspike
+  loss: mse_rate                   # mse_rate (rate-target, avoids readout saturation) | ce_count
+  correct_rate: 0.75               # target readout firing rate for true class
+  incorrect_rate: 0.15             # target readout firing rate for non-target class
+  stdp_pretrain_epochs: 1          # unsupervised STDP reservoir warmup epochs before BPTT
+  max_epochs: 15
+  batch_size: 16
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+  n_splits: 5
+  seed: 42
+  datasets: [mumtaz, tdbrain, modma]
