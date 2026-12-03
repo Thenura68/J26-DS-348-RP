@@ -24,3 +24,7 @@ outputs/*
 *.h5
 *.npy
 .env
+.matplotlib/
+
+# Just for ravidu (remove this shit later)
+eda/
