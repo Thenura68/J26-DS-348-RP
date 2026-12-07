@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+
+from snn_depression.c2_global_snn.backbone import GlobalSNNBackbone
+from snn_depression.c2_global_snn.trainer import (
+    TrainingConfig,
+    load_binary_spike_dataset,
+    pretrain_stdp_unsupervised,
+    run_kfold_experiment,
+    snn_classification_loss,
+)
+from snn_depression.common.config import load_config
+from snn_depression.common.contracts import FEATURE_DIM, check_features
+
+
+def test_c2_config_builds_backbone_and_training_config():
+    raw = load_config("c2_global_snn")
+    t_cfg = TrainingConfig.from_config(raw)
+    backbone = GlobalSNNBackbone.from_config(raw, n_input_channels=38)
+
+    assert t_cfg.reservoir_size == 128
+    assert t_cfg.ablation_mode == "full_engine"
+    assert t_cfg.loss_type == "mse_rate"
+    assert backbone.reservoir_size == 128
+    assert backbone.neuron_type == "alif"
+    assert backbone.use_ip is True
+    assert backbone.use_stdp is True
+    assert backbone.n_classes == 2
+
+
+def test_snn_classification_loss_modes():
+    logits = torch.tensor([[12.0, 2.0], [1.0, 14.0]], requires_grad=True)
+    out_spikes = torch.zeros(2, 20, 2)
+    targets = torch.tensor([0, 1], dtype=torch.long)
+
+    loss_mse = snn_classification_loss(logits, out_spikes, targets, loss_type="mse_rate")
+    loss_ce = snn_classification_loss(logits, out_spikes, targets, loss_type="ce_count")
+
+    assert loss_mse.ndim == 0 and torch.isfinite(loss_mse)
+    assert loss_ce.ndim == 0 and torch.isfinite(loss_ce)
+    loss_mse.backward()
+    assert logits.grad is not None
+
+    with pytest.raises(ValueError, match="Unknown SNN loss_type"):
+        snn_classification_loss(logits, out_spikes, targets, loss_type="invalid")
+
+
+def test_stdp_unsupervised_pretraining_updates_weights():
+    backbone = GlobalSNNBackbone(n_input_channels=16, reservoir_size=16, ablation_mode="full_engine")
+    assert backbone.stdp_layer is not None
+    w_before = backbone.stdp_layer.weight.clone()
+
+    x = (torch.rand(6, 25, 16) > 0.7).float()
+    stats = pretrain_stdp_unsupervised(backbone, x, epochs=1, batch_size=3)
+
+    w_after = backbone.stdp_layer.weight
+    assert "stdp_weight_mean" in stats
+    assert not torch.equal(w_before, w_after)
+    assert (w_after >= 0.0).all()
+
+
+def test_kfold_experiment_trains_saves_strict_checkpoint_and_resumes(tmp_path: Path):
+    dataset = load_binary_spike_dataset("synthetic", seed=7)
+    cfg = TrainingConfig(
+        reservoir_size=32,
+        ablation_mode="full_engine",
+        loss_type="mse_rate",
+        stdp_pretrain_epochs=1,
+        max_epochs=2,
+        batch_size=8,
+        lr=2e-3,
+        n_splits=2,
+        seed=7,
+    )
+
+    report = run_kfold_experiment(
+        dataset,
+        cfg,
+        dataset_name="synthetic",
+        output_dir=tmp_path,
+        resume=False,
+        device="cpu",
+    )
+
+    assert len(report["folds"]) == 2
+    assert 0.0 <= report["aggregate"]["acc"]["mean"] <= 1.0
+    assert 0.0 <= report["aggregate"]["f1"]["mean"] <= 1.0
+    assert 0.0 <= report["aggregate"]["subject_acc"]["mean"] <= 1.0
+    assert len(report["folds"][0]["cm"]) == 2
+
+    metrics_json = tmp_path / "metrics_synthetic_full_engine.json"
+    assert metrics_json.exists()
+    loaded_json = json.loads(metrics_json.read_text(encoding="utf-8"))
+    assert loaded_json["n_classes"] == 2
+
+    ckpt_path = Path(report["best_checkpoint"])
+    assert ckpt_path.exists()
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+
+    reloaded = GlobalSNNBackbone(
+        n_input_channels=ckpt["n_input_channels"],
+        reservoir_size=ckpt["reservoir_size"],
+        ablation_mode=ckpt["ablation_mode"],
+        n_classes=2,
+    )
+    # Must load cleanly without strict=False
+    reloaded.load_state_dict(ckpt["model_state_dict"], strict=True)
+
+    sample = next(iter(dataset["eval_spikes"].values()))[:2]
+    features = reloaded(sample)
+    check_features(features)
+    assert features.shape == (2, sample.shape[1], FEATURE_DIM)
+
+    # Resuming should reload completed folds immediately
+    resumed = run_kfold_experiment(
+        dataset,
+        cfg,
+        dataset_name="synthetic",
+        output_dir=tmp_path,
+        resume=True,
+        device="cpu",
+    )
+    assert resumed["aggregate"] == report["aggregate"]
