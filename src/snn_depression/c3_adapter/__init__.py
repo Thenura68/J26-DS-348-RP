@@ -7,6 +7,9 @@ Fallback: STDPFallbackBackbone spikes [B, T, C_spk] → features [B, T', 256]
 """
 
 from .adapter import PersonalSNNAdapter, decide
+from .experiment import build_backbone, make_toy_split, run_toy_experiment
+from .fallback_backbone import STDPFallbackBackbone
+from .feature_health import feature_health, linear_probe, subject_probe
 from .synthetic import (
     SyntheticDataset,
     ToyBackbone,
@@ -17,13 +20,20 @@ from .training import build_optimizer, evaluate, make_loss, train_adapter
 
 __all__ = [
     "PersonalSNNAdapter",
+    "STDPFallbackBackbone",
     "SyntheticDataset",
     "ToyBackbone",
+    "build_backbone",
     "build_optimizer",
     "decide",
     "evaluate",
+    "feature_health",
+    "linear_probe",
     "make_loss",
     "make_synthetic_dataset",
+    "make_toy_split",
+    "run_toy_experiment",
+    "subject_probe",
     "subject_train_test_split",
     "train_adapter",
 ]

@@ -55,10 +55,12 @@ def toy_config() -> dict:
     """The real c3 config, with the synthetic data shrunk so one training run takes ~2 s.
 
     Shorter windows (60 steps instead of 100) carry less evidence per window, so the class effect
-    is raised from 0.08 to 0.10 to stay learnable in 12 epochs. Shared across tests: copy it
+    is raised from 0.08 to 0.10 to stay learnable in 12 epochs. The fallback STDP backbone is
+    fitted for 1 epoch instead of 3 (Milestone 3 decision e). Shared across tests: copy it
     (copy.deepcopy) before changing anything.
     """
     cfg = load_config("c3_adapter")
     cfg["synthetic"].update(windows_per_subject=10, n_steps=60, effect=0.10)
     cfg["training"].update(epochs=12)
+    cfg["fallback_backbone"]["fit"].update(epochs=1)
     return cfg

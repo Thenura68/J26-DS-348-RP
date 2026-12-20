@@ -50,13 +50,29 @@ calibration:
   lr: 1.0e-3
   max_trainable_ratio: 0.05       # adapter params / total params
 
-fallback_backbone:
+fallback_backbone:                # Milestone 3: C3's own unsupervised STDP backbone (no labels)
   out_features: 256
   stdp:
     tau_pre_ms: 20.0
     tau_post_ms: 20.0
     a_plus: 0.01
     a_minus: 0.012
+    w_max: 1.0                    # hard bounds [0, w_max] on every weight (M3 decision b)
+    weight_mean: 0.2              # L1 normalisation: each neuron's weights sum to 0.2 * C_spk
+  neuron:                         # LIF, subtract reset, membrane reset to 0 for every window
+    dt_ms: 4.0                    # one step = one EEG sample at 250 Hz, as in C2 (M3 decision e)
+    tau_mem_ms: 40.0              # beta = exp(-4/40) = 0.905, close to the toy backbone's 0.9
+    threshold_init: 1.0
+    threshold_min: 0.1            # V_th floor, same value as the adapter's
+  inhibition:
+    k_winners: 16                 # hard k-WTA: at most 16 of 256 neurons spike per step (dec. a)
+  homeostasis:
+    target_rate: 0.0625           # intrinsic plasticity target = 16 / 256 = fair share (decision c)
+    ip_rate: 1.0                  # V_th change per unit of rate error, once per fit batch
+  fit:
+    epochs: 3                     # unsupervised STDP passes over the TRAINING subjects' windows
+    batch_size: 32                # windows simulated in parallel; STDP updates averaged over them
+  seed: 0                         # weight init + window order (the scripts pass the data seed)
 
 export:
   dtype: float16
