@@ -46,8 +46,12 @@ def parse_args() -> argparse.Namespace:
         help="SNN classification loss ('mse_rate' avoids readout saturation).",
     )
     parser.add_argument("--n-splits", type=int, default=None, help="Number of subject-wise stratified CV folds.")
+    parser.add_argument("--rate-reg", type=float, default=None, help="Override firing-rate regularization weight.")
+    parser.add_argument("--no-class-weight", action="store_true", help="Disable inverse-frequency class weighting.")
+    parser.add_argument("--no-cache", action="store_true", help="Disable saving encoded dataset cache.")
     parser.add_argument("--max-subjects", type=int, default=None, help="Cap number of subjects loaded.")
     parser.add_argument("--data-dir", type=Path, default=None, help="Optional override for dataset root.")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="Writable directory for encoded .pt spike caches.")
     parser.add_argument("--output-dir", type=Path, default=None, help="Optional override for output directory.")
     parser.add_argument("--no-resume", action="store_true", help="Ignore existing completed fold checkpoints.")
     parser.add_argument("--device", default="auto", help="Compute device: auto, cpu, or cuda.")
@@ -74,6 +78,10 @@ def main() -> None:
         overrides["loss_type"] = args.loss
     if args.n_splits is not None:
         overrides["n_splits"] = args.n_splits
+    if args.rate_reg is not None:
+        overrides["rate_reg_weight"] = args.rate_reg
+    if args.no_class_weight:
+        overrides["class_weighted"] = False
 
     if overrides:
         base_cfg = replace(base_cfg, **overrides)
@@ -82,7 +90,9 @@ def main() -> None:
     dataset = load_binary_spike_dataset(
         args.dataset,
         data_dir=args.data_dir,
+        cache_dir=args.cache_dir,
         max_subjects=args.max_subjects,
+        cache=not args.no_cache,
         seed=base_cfg.seed,
     )
     print(
@@ -107,12 +117,16 @@ def main() -> None:
         f1 = agg.get("f1", {})
         sp = agg.get("sparsity", {})
         subj_acc = agg.get("subject_acc", {})
+        lat = agg.get("latency_ms", {})
+        eng = agg.get("energy_savings_vs_ann", {})
         print(
             f"[C2] {mode} DONE -> "
             f"Win Acc: {acc.get('mean', 0.0)*100:.2f}% ± {acc.get('std', 0.0)*100:.2f}% | "
             f"Macro-F1: {f1.get('mean', 0.0):.3f} ± {f1.get('std', 0.0):.3f} | "
             f"Subj Acc: {subj_acc.get('mean', 0.0)*100:.2f}% | "
-            f"Sparsity: {sp.get('mean', 0.0)*100:.1f}%"
+            f"Sparsity: {sp.get('mean', 0.0)*100:.1f}% | "
+            f"CPU: {lat.get('mean', 0.0):.1f} ms | "
+            f"Energy: {eng.get('mean', 0.0):.1f}x vs ANN"
         )
         print(f"[C2] Best checkpoint: {report['best_checkpoint']}")
 

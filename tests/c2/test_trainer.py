@@ -9,6 +9,7 @@ import torch
 from snn_depression.c2_global_snn.backbone import GlobalSNNBackbone
 from snn_depression.c2_global_snn.trainer import (
     TrainingConfig,
+    compute_class_weights,
     load_binary_spike_dataset,
     pretrain_stdp_unsupervised,
     run_kfold_experiment,
@@ -26,6 +27,8 @@ def test_c2_config_builds_backbone_and_training_config():
     assert t_cfg.reservoir_size == 128
     assert t_cfg.ablation_mode == "full_engine"
     assert t_cfg.loss_type == "mse_rate"
+    assert t_cfg.class_weighted is True
+    assert t_cfg.rate_reg_weight == pytest.approx(0.01)
     assert backbone.reservoir_size == 128
     assert backbone.neuron_type == "alif"
     assert backbone.use_ip is True
@@ -36,10 +39,21 @@ def test_c2_config_builds_backbone_and_training_config():
 def test_snn_classification_loss_modes():
     logits = torch.tensor([[12.0, 2.0], [1.0, 14.0]], requires_grad=True)
     out_spikes = torch.zeros(2, 20, 2)
+    res_spikes = torch.zeros(2, 20, 8)
     targets = torch.tensor([0, 1], dtype=torch.long)
+    cw = compute_class_weights(torch.tensor([0, 0, 0, 1]))
+    assert cw[1] > cw[0]
 
-    loss_mse = snn_classification_loss(logits, out_spikes, targets, loss_type="mse_rate")
-    loss_ce = snn_classification_loss(logits, out_spikes, targets, loss_type="ce_count")
+    loss_mse = snn_classification_loss(
+        logits,
+        out_spikes,
+        targets,
+        loss_type="mse_rate",
+        class_weights=cw,
+        res_spikes=res_spikes,
+        rate_reg_weight=0.05,
+    )
+    loss_ce = snn_classification_loss(logits, out_spikes, targets, loss_type="ce_count", class_weights=cw)
 
     assert loss_mse.ndim == 0 and torch.isfinite(loss_mse)
     assert loss_ce.ndim == 0 and torch.isfinite(loss_ce)
@@ -91,6 +105,8 @@ def test_kfold_experiment_trains_saves_strict_checkpoint_and_resumes(tmp_path: P
     assert 0.0 <= report["aggregate"]["acc"]["mean"] <= 1.0
     assert 0.0 <= report["aggregate"]["f1"]["mean"] <= 1.0
     assert 0.0 <= report["aggregate"]["subject_acc"]["mean"] <= 1.0
+    assert report["aggregate"]["latency_ms"]["mean"] > 0.0
+    assert report["aggregate"]["energy_savings_vs_ann"]["mean"] > 0.0
     assert len(report["folds"][0]["cm"]) == 2
 
     metrics_json = tmp_path / "metrics_synthetic_full_engine.json"
@@ -126,3 +142,13 @@ def test_kfold_experiment_trains_saves_strict_checkpoint_and_resumes(tmp_path: P
         device="cpu",
     )
     assert resumed["aggregate"] == report["aggregate"]
+
+
+def test_load_dataset_uses_custom_cache_dir(tmp_path: Path):
+    dummy = load_binary_spike_dataset("synthetic", seed=11)
+    cache_file = tmp_path / "mumtaz_encoded_EC_k1.0.pt"
+    torch.save(dummy, cache_file)
+
+    loaded = load_binary_spike_dataset("mumtaz", cache_dir=tmp_path, seed=11)
+    assert loaded["subjects"] == dummy["subjects"]
+    assert loaded["spike_channels"] == dummy["spike_channels"]

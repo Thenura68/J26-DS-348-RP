@@ -34,6 +34,10 @@ training:
   lr: 1.0e-3
   weight_decay: 1.0e-4
   grad_clip: 1.0
+  class_weighted: true             # inverse-frequency class weights for imbalanced HC/MDD folds
+  rate_reg_weight: 0.01            # homeostatic reservoir rate regularization (10-35 Hz)
+  use_scheduler: true              # CosineAnnealingLR per fold
+  early_stopping_patience: 6
   n_splits: 5
   seed: 42
   datasets: [mumtaz, tdbrain, modma]
