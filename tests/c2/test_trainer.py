@@ -29,6 +29,12 @@ def test_c2_config_builds_backbone_and_training_config():
     assert t_cfg.loss_type == "mse_rate"
     assert t_cfg.class_weighted is True
     assert t_cfg.rate_reg_weight == pytest.approx(0.01)
+    assert t_cfg.v_th_init == pytest.approx(0.5)
+    assert t_cfg.dropout == pytest.approx(0.30)
+    assert t_cfg.beta_ad_min == pytest.approx(0.10)
+    assert t_cfg.spike_dropout == pytest.approx(0.10)
+    assert t_cfg.weight_decay == pytest.approx(1.0e-3)
+    assert t_cfg.stdp_pretrain_epochs == 2
     assert backbone.reservoir_size == 128
     assert backbone.neuron_type == "alif"
     assert backbone.use_ip is True

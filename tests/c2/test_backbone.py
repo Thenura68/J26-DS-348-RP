@@ -132,3 +132,31 @@ def test_c3_adapter_integration():
     assert pred_classes.shape == (batch,)
     assert silent_flags.shape == (batch,)
 
+
+def test_backbone_v2_threshold_extract_determinism_and_stdp_ip():
+    backbone = GlobalSNNBackbone(
+        n_input_channels=38,
+        reservoir_size=32,
+        ablation_mode="full_engine",
+        v_th_init=0.5,
+        dropout=0.5,
+        beta_ad_min=0.1,
+    )
+    assert torch.allclose(
+        backbone.reservoir_neuron.v_th,
+        torch.full_like(backbone.reservoir_neuron.v_th, 0.5),
+    )
+
+    # extract() must stay deterministic in train() mode even when classifier dropout is active
+    backbone.train()
+    spikes = (torch.rand(2, 25, 38) > 0.85).float()
+    feat1 = backbone.extract(spikes)
+    feat2 = backbone.extract(spikes)
+    assert torch.allclose(feat1, feat2)
+
+    # fit_stdp() should also run IP calibration when use_ip=True in train() mode
+    v_th_before = backbone.reservoir_neuron.v_th.clone()
+    silent_spikes = torch.zeros(2, 25, 38)
+    backbone.fit_stdp(silent_spikes)
+    assert not torch.allclose(backbone.reservoir_neuron.v_th, v_th_before)
+

@@ -50,11 +50,11 @@ class TrainingConfig:
     loss_type: str = "mse_rate"
     correct_rate: float = 0.75
     incorrect_rate: float = 0.15
-    stdp_pretrain_epochs: int = 1
+    stdp_pretrain_epochs: int = 2
     max_epochs: int = 15
     batch_size: int = 16
     lr: float = 1.0e-3
-    weight_decay: float = 1.0e-4
+    weight_decay: float = 1.0e-3
     grad_clip: float = 1.0
     class_weighted: bool = True
     rate_reg_weight: float = 0.01
@@ -65,6 +65,10 @@ class TrainingConfig:
     spectral_radius: float = 0.95
     dt_ms: float = 4.0
     gamma: float = 10.0
+    v_th_init: float = 0.5
+    dropout: float = 0.30
+    beta_ad_min: float = 0.10
+    spike_dropout: float = 0.10
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> TrainingConfig:
@@ -100,11 +104,11 @@ class TrainingConfig:
             loss_type=str(t_cfg.get("loss", "mse_rate")),
             correct_rate=float(t_cfg.get("correct_rate", 0.75)),
             incorrect_rate=float(t_cfg.get("incorrect_rate", 0.15)),
-            stdp_pretrain_epochs=int(t_cfg.get("stdp_pretrain_epochs", 1)),
+            stdp_pretrain_epochs=int(t_cfg.get("stdp_pretrain_epochs", 2)),
             max_epochs=int(t_cfg.get("max_epochs") or 15),
             batch_size=int(t_cfg.get("batch_size") or 16),
             lr=float(t_cfg.get("lr") or 1.0e-3),
-            weight_decay=float(t_cfg.get("weight_decay", 1.0e-4)),
+            weight_decay=float(t_cfg.get("weight_decay", 1.0e-3)),
             grad_clip=float(t_cfg.get("grad_clip", 1.0)),
             class_weighted=bool(t_cfg.get("class_weighted", True)),
             rate_reg_weight=float(t_cfg.get("rate_reg_weight", 0.01)),
@@ -115,6 +119,10 @@ class TrainingConfig:
             spectral_radius=float(b_cfg.get("spectral_radius", 0.95)),
             dt_ms=float(b_cfg.get("dt_ms", 4.0)),
             gamma=float(b_cfg.get("gamma", 10.0)),
+            v_th_init=float(b_cfg.get("v_th_init", 0.5)),
+            dropout=float(b_cfg.get("dropout", 0.30)),
+            beta_ad_min=float(b_cfg.get("beta_ad_min", 0.10)),
+            spike_dropout=float(t_cfg.get("spike_dropout", 0.10)),
         )
 
 
@@ -253,6 +261,8 @@ def train_one_epoch(
     for start in range(0, n_samples, cfg.batch_size):
         idx = perm[start : start + cfg.batch_size]
         bx = x_train[idx].to(device)
+        if cfg.spike_dropout > 0.0:
+            bx = bx * (torch.rand_like(bx) > cfg.spike_dropout).to(bx.dtype)
         by = y_train[idx].to(device)
 
         optimizer.zero_grad()
@@ -709,6 +719,9 @@ def run_kfold_experiment(
             dt_ms=cfg.dt_ms,
             n_classes=2,
             gamma=cfg.gamma,
+            v_th_init=cfg.v_th_init,
+            dropout=cfg.dropout,
+            beta_ad_min=cfg.beta_ad_min,
         ).to(dev)
 
         # Phase 1: Unsupervised STDP pre-training

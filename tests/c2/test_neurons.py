@@ -84,3 +84,14 @@ def test_intrinsic_plasticity():
     assert (neuron.v_th[4:] < initial_v_th[4:]).all()
     assert stats["adjusted_neurons"] == size
 
+
+def test_alif_clamp_parameters_beta_ad_floor():
+    alif = ALIFNeuron(size=8, beta_init=0.9, v_th_init=0.5, beta_ad_init=0.2)
+    with torch.no_grad():
+        alif.beta_ad.fill_(0.0)
+        alif.v_th.fill_(0.02)
+
+    alif.clamp_parameters(v_th_min=0.1, beta_ad_min=0.1)
+    assert torch.allclose(alif.beta_ad, torch.full_like(alif.beta_ad, 0.1))
+    assert torch.allclose(alif.v_th, torch.full_like(alif.v_th, 0.1))
+

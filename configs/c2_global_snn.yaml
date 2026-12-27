@@ -7,6 +7,9 @@ backbone:
   spectral_radius: 0.95
   dt_ms: 4.0                       # 250 Hz time resolution
   gamma: 10.0                      # SuperSpike surrogate steepness
+  v_th_init: 0.5                   # lower initial threshold to avoid Epoch 1 reservoir starvation
+  dropout: 0.30                   
+  beta_ad_min: 0.10                # minimum ALIF adaptation strength floor
   n_classes: 2                     
   intrinsic_plasticity:
     enabled: true
@@ -28,11 +31,12 @@ training:
   loss: mse_rate                   # mse_rate (rate-target, avoids readout saturation) | ce_count
   correct_rate: 0.75               # target readout firing rate for true class
   incorrect_rate: 0.15             # target readout firing rate for non-target class
-  stdp_pretrain_epochs: 1          # unsupervised STDP reservoir warmup epochs before BPTT
+  stdp_pretrain_epochs: 2          # unsupervised STDP reservoir warmup epochs before BPTT
   max_epochs: 15
   batch_size: 16
   lr: 1.0e-3
-  weight_decay: 1.0e-4
+  weight_decay: 1.0e-3
+  spike_dropout: 0.10              # random input spike masking during training only
   grad_clip: 1.0
   class_weighted: true             # inverse-frequency class weights for imbalanced HC/MDD folds
   rate_reg_weight: 0.01            # homeostatic reservoir rate regularization (10-35 Hz)

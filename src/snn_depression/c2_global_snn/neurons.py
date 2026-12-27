@@ -115,11 +115,11 @@ class ALIFNeuron(nn.Module):
             self.register_buffer("v_th", torch.full((size,), float(v_th_init), dtype=torch.float32))
             self.register_buffer("beta_ad", torch.full((size,), float(beta_ad_init), dtype=torch.float32))
 
-    def clamp_parameters(self, v_th_min: float = 0.1) -> None:
+    def clamp_parameters(self, v_th_min: float = 0.1, beta_ad_min: float = 0.1) -> None:
         with torch.no_grad():
             self.beta.clamp_(0.01, 0.999)
             self.v_th.clamp_(min=v_th_min)
-            self.beta_ad.clamp_(min=0.0, max=5.0)
+            self.beta_ad.clamp_(min=beta_ad_min, max=5.0)
 
     def init_state(self, batch_size: int, device: torch.device) -> Tuple[Tensor, Tensor]:
         u = torch.zeros(batch_size, self.size, device=device, dtype=torch.float32)

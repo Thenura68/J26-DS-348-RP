@@ -27,8 +27,11 @@ class GlobalSNNBackbone(FeatureBackbone):
         use_stdp: bool = True,
         spectral_radius: float = 0.95,
         dt_ms: float = 4.0,  
-        n_classes: int = 2,  
+        n_classes: int = 2,
         gamma: float = 10.0,
+        v_th_init: float = 0.5,
+        dropout: float = 0.30,
+        beta_ad_min: float = 0.10,
         ablation_mode: str | None = None,
     ):
         super().__init__()
@@ -40,6 +43,9 @@ class GlobalSNNBackbone(FeatureBackbone):
         self.n_classes = int(n_classes)
         self.dt_ms = float(dt_ms)
         self.gamma = float(gamma)
+        self.v_th_init = float(v_th_init)
+        self.dropout = float(dropout)
+        self.beta_ad_min = float(beta_ad_min)
         self.spectral_radius = float(spectral_radius)
 
         # Apply ablation settings
@@ -60,7 +66,7 @@ class GlobalSNNBackbone(FeatureBackbone):
             self.reservoir_neuron = ALIFNeuron(
                 size=self.reservoir_size,
                 beta_init=0.9,
-                v_th_init=1.0,
+                v_th_init=self.v_th_init,
                 tau_ad_ms=500.0,
                 dt_ms=self.dt_ms,
                 beta_ad_init=0.5,
@@ -70,7 +76,7 @@ class GlobalSNNBackbone(FeatureBackbone):
             self.reservoir_neuron = LIFNeuron(
                 size=self.reservoir_size,
                 beta_init=0.9,
-                v_th_init=1.0,
+                v_th_init=self.v_th_init,
                 gamma=self.gamma,
             )
 
@@ -93,6 +99,7 @@ class GlobalSNNBackbone(FeatureBackbone):
 
         # Feature Readout Projection -> FEATURE_DIM (256) for Adaptation layer
         self.feature_proj = nn.Linear(self.reservoir_size, FEATURE_DIM)
+        self.feature_dropout = nn.Dropout(p=self.dropout)
 
         # Supervised Readout Classification Head 
         self.classifier = nn.Linear(FEATURE_DIM, self.n_classes)
@@ -142,6 +149,9 @@ class GlobalSNNBackbone(FeatureBackbone):
             dt_ms=float(b_cfg.get("dt_ms", 4.0)),
             n_classes=int(b_cfg.get("n_classes", 2)),
             gamma=float(b_cfg.get("gamma", 10.0)),
+            v_th_init=float(b_cfg.get("v_th_init", 0.5)),
+            dropout=float(b_cfg.get("dropout", 0.30)),
+            beta_ad_min=float(b_cfg.get("beta_ad_min", 0.10)),
             ablation_mode=b_cfg.get("ablation_mode"),
         )
         if isinstance(ip_cfg, dict):
@@ -257,7 +267,7 @@ class GlobalSNNBackbone(FeatureBackbone):
         readout_spikes = []
         readout_mems = []
 
-        class_currents = self.classifier(features)
+        class_currents = self.classifier(self.feature_dropout(features))
 
         for t in range(n_steps):
             s_out, readout_u = self.readout_lif.step(class_currents[:, t, :], readout_u)
@@ -307,7 +317,9 @@ class GlobalSNNBackbone(FeatureBackbone):
         }
 
     def constrain_parameters(self) -> None:
-        if isinstance(self.reservoir_neuron, (LIFNeuron, ALIFNeuron)):
+        if isinstance(self.reservoir_neuron, ALIFNeuron):
+            self.reservoir_neuron.clamp_parameters(v_th_min=0.1, beta_ad_min=self.beta_ad_min)
+        elif isinstance(self.reservoir_neuron, LIFNeuron):
             self.reservoir_neuron.clamp_parameters(v_th_min=0.1)
         self.readout_lif.clamp_parameters(v_th_min=0.1)
         if self.stdp_layer is not None:
@@ -355,6 +367,7 @@ class GlobalSNNBackbone(FeatureBackbone):
         alpha_rec = self.stdp_layer.alpha_pre
         a_plus = self.stdp_layer.a_plus
         a_minus = self.stdp_layer.a_minus
+        res_spikes_list: list[Tensor] = []
 
         for t in range(n_steps):
             i_in = feedforward[:, t, :]
@@ -363,6 +376,9 @@ class GlobalSNNBackbone(FeatureBackbone):
                 s_res, res_state, _ = self.reservoir_neuron.step(i_in + i_rec, res_state)
             else:
                 s_res, res_state = self.reservoir_neuron.step(i_in + i_rec, res_state)
+
+            if self.use_ip and self.training:
+                res_spikes_list.append(s_res)
 
             if update_recurrent and self.training and dw_rec_accum is not None:
                 rec_trace = alpha_rec * rec_trace + s_res_prev
@@ -377,3 +393,7 @@ class GlobalSNNBackbone(FeatureBackbone):
             self.w_rec.data.add_(rec_lr * (dw_rec_accum / float(max(1, n_steps))))
             self.w_rec.data.clamp_(-1.0, 1.0)
             self._rescale_recurrent_weights()
+
+        if self.use_ip and self.training and res_spikes_list:
+            window_sec = n_steps * (self.dt_ms / 1000.0)
+            self.apply_intrinsic_plasticity(torch.stack(res_spikes_list, dim=1), window_sec)
