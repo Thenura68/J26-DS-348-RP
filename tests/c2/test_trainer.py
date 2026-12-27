@@ -9,6 +9,7 @@ import torch
 from snn_depression.c2_global_snn.backbone import GlobalSNNBackbone
 from snn_depression.c2_global_snn.trainer import (
     TrainingConfig,
+    build_optimizer,
     compute_class_weights,
     load_binary_spike_dataset,
     pretrain_stdp_unsupervised,
@@ -68,6 +69,24 @@ def test_snn_classification_loss_modes():
 
     with pytest.raises(ValueError, match="Unknown SNN loss_type"):
         snn_classification_loss(logits, out_spikes, targets, loss_type="invalid")
+
+
+def test_build_optimizer_decouples_reservoir_from_weight_decay():
+    backbone = GlobalSNNBackbone(n_input_channels=16, reservoir_size=16, ablation_mode="full_engine")
+    cfg = TrainingConfig(lr=1e-3, weight_decay=1e-3)
+    opt = build_optimizer(backbone, cfg)
+
+    assert isinstance(opt, torch.optim.AdamW)
+    assert len(opt.param_groups) == 2
+    decay_ids = {id(p) for p in opt.param_groups[0]["params"]}
+    no_decay_ids = {id(p) for p in opt.param_groups[1]["params"]}
+    assert opt.param_groups[0]["weight_decay"] == pytest.approx(1e-3)
+    assert opt.param_groups[1]["weight_decay"] == pytest.approx(0.0)
+    assert id(backbone.feature_proj.weight) in decay_ids
+    assert id(backbone.classifier.weight) in decay_ids
+    assert id(backbone.input_proj.weight) in no_decay_ids
+    assert id(backbone.w_rec) in no_decay_ids
+    assert id(backbone.reservoir_neuron.v_th) in no_decay_ids
 
 
 def test_stdp_unsupervised_pretraining_updates_weights():

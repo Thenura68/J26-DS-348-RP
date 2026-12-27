@@ -235,6 +235,31 @@ def pretrain_stdp_unsupervised(
     }
 
 
+def build_optimizer(backbone: GlobalSNNBackbone, cfg: TrainingConfig) -> torch.optim.Optimizer:
+    """Create AdamW with decoupled weight decay on readout projections only.
+
+    Applying coupled L2 decay in Adam across neuron parameters and sparse
+    reservoir input/recurrent weights shrinks them on every batch when spikes
+    are sparse, collapsing reservoir firing rates over long datasets.
+    """
+    decay_names = {"feature_proj.weight", "classifier.weight"}
+    decay_params = []
+    no_decay_params = []
+    for name, param in backbone.named_parameters():
+        if not param.requires_grad:
+            continue
+        if name in decay_names:
+            decay_params.append(param)
+        else:
+            no_decay_params.append(param)
+
+    param_groups = [
+        {"params": decay_params, "weight_decay": cfg.weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    return torch.optim.AdamW([g for g in param_groups if g["params"]], lr=cfg.lr)
+
+
 def train_one_epoch(
     backbone: GlobalSNNBackbone,
     optimizer: torch.optim.Optimizer,
@@ -735,11 +760,7 @@ def run_kfold_experiment(
 
         # Phase 2: Supervised SuperSpike BPTT + Homeostatic IP
         class_weights = compute_class_weights(y_train, n_classes=2) if cfg.class_weighted else None
-        optimizer = torch.optim.Adam(
-            [p for p in backbone.parameters() if p.requires_grad],
-            lr=cfg.lr,
-            weight_decay=cfg.weight_decay,
-        )
+        optimizer = build_optimizer(backbone, cfg)
         scheduler = (
             torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, cfg.max_epochs))
             if cfg.use_scheduler
