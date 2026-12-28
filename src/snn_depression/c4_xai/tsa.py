@@ -32,6 +32,7 @@ import torch
 from torch import Tensor, nn
 
 
+#did it spike and how recently
 def spike_timing_scores(spikes: Tensor, beta: float, variant: str = "ns") -> Tensor:
     """Timing score N for one layer: spikes [B, T, N] (0/1) → scores [B, T, N].
 
@@ -50,6 +51,7 @@ def spike_timing_scores(spikes: Tensor, beta: float, variant: str = "ns") -> Ten
     return scores
 
 
+#the maths,multiplied along the paths and add up
 def tsa_attribution(layer_spikes: Sequence[Tensor], weights: Sequence[Tensor],
                     betas: Sequence[float], probs: Tensor, variant: str = "ns") -> Tensor:
     """Attribution of every input channel at every step to every class.
@@ -76,6 +78,7 @@ def tsa_attribution(layer_spikes: Sequence[Tensor], weights: Sequence[Tensor],
     return r.permute(0, 3, 2, 1).contiguous()                        # [B, K, C_in, T]
 
 
+#even if its F3 on and F3 off  it gives one score finally per electrode
 def merge_on_off(attr: Tensor) -> Tensor:
     """Sum ON and OFF channels per electrode: [..., 2·C_eeg, T] → [..., C_eeg, T].
 
@@ -85,6 +88,7 @@ def merge_on_off(attr: Tensor) -> Tensor:
     return attr[..., :c, :] + attr[..., c:, :]
 
 
+#the wrapper we call that uses above 3 functions
 class TemporalSpikeAttribution:
     """TSA for a backbone + readout pair (practice SNN now; C2 backbone + C3 adapter later).
 

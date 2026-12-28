@@ -16,7 +16,7 @@ KEY, SILENT = 1, 2              # electrode wired to the output; electrode wired
 HC, MDD = 0, 1
 
 
-#Building the fake networks
+#Building the fake networks (To ccheck whether a explanation is correct we need a model where we already know the answer)
 def hand_wired_net() -> tuple[PracticeBackbone, PracticeReadout]:
     """Electrodes KEY and SILENT (ON channels) → hidden neuron 0 → +MDD / −HC. Everything else 0."""
     bb = PracticeBackbone(n_inputs=2 * C_EEG)
@@ -30,7 +30,7 @@ def hand_wired_net() -> tuple[PracticeBackbone, PracticeReadout]:
     ro.weight, ro.threshold = w2, 0.5
     return bb, ro
 
-
+#Creating the fake input
 def toy_spikes(seed: int = 0) -> torch.Tensor:
     """[B, T, 2·C_EEG]: random spikes everywhere except SILENT, which never spikes."""
     g = torch.Generator().manual_seed(seed)
@@ -39,7 +39,7 @@ def toy_spikes(seed: int = 0) -> torch.Tensor:
     x[:, :, C_EEG + SILENT] = 0
     return x
 
-
+#TSA formula written as simple loops
 def slow_tsa(x, h, w1, w2, probs, beta, variant):
     """Readable reference: the TSA formula written as plain loops (one window).
 
@@ -65,13 +65,14 @@ def slow_tsa(x, h, w1, w2, probs, beta, variant):
     return out
 
 
+#Test 1 : The output shape test
 def test_output_shape_matches_contract():
     bb, ro = hand_wired_net()
     attr = TemporalSpikeAttribution(bb, ro).attribute(toy_spikes())
     assert attr.shape == (B, 2, C_EEG, T)          # [B, classes, electrodes, time]
     assert attr.dtype == torch.float32 and torch.isfinite(attr).all()
 
-
+#Test 2: Test to check whether only connected electrode gets credit
 def test_only_the_wired_electrode_gets_credit():
     bb, ro = hand_wired_net()
     for variant in ("s", "ns"):
@@ -81,6 +82,7 @@ def test_only_the_wired_electrode_gets_credit():
         assert attr[:, MDD, KEY].sum() > 0
 
 
+#Test 3 : The sign
 def test_sign_follows_the_vote():
     """Neuron 0 votes for MDD and against HC, so KEY must be positive for MDD, negative for HC."""
     bb, ro = hand_wired_net()
@@ -89,6 +91,7 @@ def test_sign_follows_the_vote():
     assert (attr[:, HC, KEY] <= 0).all() and attr[:, HC, KEY].sum() < 0
 
 
+#Test 4: No spike no credit
 def test_no_spike_no_credit():
     """SILENT is wired like KEY but never spikes: zero credit in TSA-S, net negative in TSA-NS.
 
@@ -106,6 +109,7 @@ def test_no_spike_no_credit():
     assert attr_ns.sum() < 0
 
 
+#Test 5: Timing the leaky matched change
 def test_timing_paper_fades_leak_matched_does_not():
     """KEY spikes once early and once late. With the paper's decay the late spike gets more credit;
     leak-matched decay with the non-leaking readout (β = 1) gives both the same credit."""
@@ -119,6 +123,7 @@ def test_timing_paper_fades_leak_matched_does_not():
     assert torch.isclose(leak[late], leak[early]) and leak[late] > 0
 
 
+#Test 6: Fast code = Slow formula
 def test_fast_tsa_equals_slow_loops():
     """The fast backwards computation must equal the plain-loop formula, for S and NS."""
     g = torch.Generator().manual_seed(1)
@@ -132,6 +137,7 @@ def test_fast_tsa_equals_slow_loops():
         assert torch.allclose(fast, slow, atol=1e-5)
 
 
+#Test 7: Timing scores by hand
 def test_timing_scores():
     spikes = torch.tensor([[[1.0], [0.0]]])                     # [B=1, T=2, N=1]
     s = spike_timing_scores(spikes, beta=0.5, variant="s")
@@ -140,6 +146,7 @@ def test_timing_scores():
     assert torch.allclose(ns[0, :, 0], torch.tensor([0.25, -0.5])) # silence = −0.5^1 / 1
 
 
+#Test 8: On + Off merge
 def test_merge_on_off_adds_the_two_halves():
     attr = torch.arange(2 * 2 * C_EEG * T, dtype=torch.float32).reshape(2, 2 * C_EEG, T)
     merged = merge_on_off(attr)
