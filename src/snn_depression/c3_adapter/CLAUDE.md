@@ -2,106 +2,123 @@
 
 Owner: Jayarathna P.D.T.M (IT23241596) · Branch: `Personalized-Adaptive-Layer`
 Supervisor: Dr. Mahima Weerasinghe · Co-supervisor: Ms. Adya Dissanayake
-Title in proposal: "Personalized SNN Adapter Layer — Patient-Adaptive Classification for
+Project: J26-DS-348 (SLIIT IT4010), specialisation Data Science. Always say "SNN", never "SCNN".
+Proposal title: "Personalized SNN Adapter Layer — Patient-Adaptive Classification for
 Depression Severity Staging".
 
-Work only inside this folder, `tests/c3/`, `notebooks/c3/`, `configs/c3_adapter.yaml` and
-`scripts/c3_*.py`. Shared code (`common/`, `data/`, `evaluation/`) is read-only for this
-component — if a change there is needed, stop and tell me instead of editing it.
+**Read `PROGRESS.md` in this folder at the start of every session.** It is the full memory of
+what has been built, decided and measured so far (Milestones 1–3, PP1, frontend, open items).
+Detailed reports are in `reports/` (Milestone 1 report, Milestone 1 manual testing guide,
+Milestone 2 report, Milestone 3 report).
+
+## Where I may work
+Only inside this folder, `tests/c3/`, `notebooks/c3/`, `configs/c3_adapter.yaml`,
+`scripts/c3_*.py` and `Frontend/components/c3_adapter/`. Shared code (`common/`, `data/`,
+`evaluation/`, `configs/common.yaml`, `docs/interface_contract.md`, `Frontend/app.py`,
+`Frontend/shared/`) is read-only for this component — if a change there is needed, STOP and tell
+me instead of editing it. Never commit data, checkpoints, patient profiles or keys.
 
 ## What this component does
-A lightweight, trainable SNN classification head mounted on a FROZEN feature backbone. It turns
-backbone features into a depression severity class (mild / moderate / severe) and adapts to each
-new patient from ~2 minutes of their EEG, without retraining or overwriting the backbone.
+A lightweight, trainable SNN classification head on a FROZEN feature backbone. It turns backbone
+features into a depression severity class (non_depressed / moderate / severe: shared contract since
+20 Oct 2026; PHQ-9 0–9 / 10–19 / 20–27) and will adapt to each new patient from ~2 minutes of their
+EEG without retraining or overwriting the backbone.
 
 ```
-spikes [B,T,C_spk] ──► backbone (frozen)  ──► features [B,T',256] ──► PersonalSNNAdapter ──► spike_counts [B,3]
-                       primary:  C2 GlobalSNNBackbone                                        spike_record [B,T',3]
-                       fallback: C3 STDPFallbackBackbone                                     argmax → severity
+spikes [B,T,C_spk] ─► backbone (frozen) ─► features [B,T',256] ─► PersonalSNNAdapter ─► spike_counts [B,3]
+                      primary:  C2 GlobalSNNBackbone                                    spike_record [B,T',3] (→ C4)
+                      fallback: C3 STDPFallbackBackbone (Milestone 3, done)            predict() → (class, silent flag)
+                      toy:      ToyBackbone (synthetic.py, fixed random LIF reservoir; M2 reference)
 ```
 
-## Why the fallback backbone exists
-NOT a runtime safety switch. It removes this component's dependency on Component 2: if C2's
-output can't be connected (shape / time-resolution mismatch, or C2 not ready), the adapter is
-mounted on our own STDP+SNN backbone instead. Both backbones subclass
-`common.contracts.FeatureBackbone` and return `[B, T', 256]`, so the adapter never changes.
-Requested by the topic assessment panel ("get rid of dependency"). Until C2 delivers, all
-development and experiments run on the fallback backbone.
+The fallback backbone is NOT a runtime switch: it removes the dependency on C2 (panel comment
+"get rid of dependency"). Every backbone subclasses `common.contracts.FeatureBackbone` and returns
+`[B, T', 256]`, so the adapter never changes.
 
-## Files
-| File | Contents |
-|---|---|
-| `adapter.py` | `PersonalSNNAdapter` — the core trainable layer |
-| `fallback_backbone.py` | `STDPFallbackBackbone(FeatureBackbone)` — unsupervised STDP + LIF |
-| `calibration.py` | per-patient calibration with the backbone frozen |
-| `profile_io.py` | encrypted float16 export/import of adapter parameters |
+## Status (see PROGRESS.md for details and numbers)
+| # | Milestone | Status |
+|---|---|---|
+| 1 | `PersonalSNNAdapter` + 27 tests | ✅ Done (commit 13cbe6b) |
+| 2 | Toy training on synthetic data + 27 tests + script + decisions (a)(b)(c) | ✅ Done |
+| — | Streamlit frontend page for C3 (used at PP1, 23 Oct 2026) | ✅ Done (on `main`; toy backbone only) |
+| 3 | `STDPFallbackBackbone` (unsupervised STDP + LIF) + feature health + backbone comparison + 31 tests | ✅ Done (20 Dec 2026) |
+| 4 | Population training + **label-free** patient calibration (`calibration.py`) | ⏳ Next |
+| 5 | Encrypted float16 profile export/import (`profile_io.py`) | ⏳ |
+| 6 | Profiling script (`scripts/c3_profile.py`): latency, size, trainable ratio | ⏳ |
+| 7 | MODMA experiments on the shared subject-wise folds (stratified 5-fold × 5; was LOSO — to agree), baselines, statistics | ⏳ |
 
-## Adapter design (target)
-- Input `[B, T', 256]` float32 — may be spikes, rates or membrane values; must not assume a fixed T'.
-- Feature compression: `Linear(256 → 64)` → LIF hidden layer (64).
-- Output: `Linear(64 → 3)` → LIF output layer, 3 neurons = [mild, moderate, severe].
-- LIF via snnTorch `Leaky`, learnable decay β and threshold V_th, atan surrogate gradient.
-  U[t] (membrane potential) is a STATE, not a parameter — what is learned is weights, β, V_th.
-- Prediction = class with highest accumulated output spike count over time.
-- snnTorch is time-first internally: transpose `[B,T,F] → [T,B,F]` inside `forward`, return batch-first.
-- Return `(spike_counts [B,3], spike_record [B,T',3])` and pass both through
-  `common.contracts.check_adapter_output`. C4 (XAI) needs `spike_record`.
-- Param count ≈ 16.6k (≈65 KB fp32). Profile target ~48 KB → export as float16 (≈33 KB).
-- Trainable ratio target < 5%: adapter params / (adapter + backbone params); report it with
-  `evaluation.profiling.trainable_ratio`. Requires a backbone of roughly ≥ 320k params.
+## Files (current)
+| File | Contents | State |
+|---|---|---|
+| `adapter.py` | `PersonalSNNAdapter` (fc1 256→64 → LIF(64) → fc2 64→3 → LIF(3)), `from_config`, `forward`, `predict`, `_simulate`, `constrain_parameters`; module function `decide` | Done |
+| `synthetic.py` | `SyntheticDataset`, `make_synthetic_dataset`, `subject_train_test_split`, `ToyBackbone` | Done |
+| `training.py` | `make_loss`, `build_optimizer`, `check_optimizer_excludes`, `min_threshold`, `compute_features`, `evaluate`, `train_adapter` | Done |
+| `fallback_backbone.py` | `STDPFallbackBackbone`: `from_config`, `stdp_fit` (no labels), `extract`, `_simulate`, `_k_winners`, `_normalise_weights`, `_intrinsic_plasticity` | Done (M3) |
+| `feature_health.py` | `feature_health` (no labels), `linear_probe`, `subject_probe` (labels/IDs only to evaluate) | Done (M3) |
+| `experiment.py` | `make_toy_split`, `build_backbone` (fits on training spikes only, freezes), `run_toy_experiment` | Done (M3) |
+| `calibration.py` | `calibrate` | Stub (M4) |
+| `profile_io.py` | `save_profile`, `load_profile` | Stub (M5) |
+| `../../scripts/c3_toy_train.py` | CLI toy run, `--backbone {toy,fallback}`, `--data-seed` | Done |
+| `../../scripts/c3_compare_backbones.py` | Toy vs fallback on the 5 M2 seed pairs | Done (M3) |
+| `tests/c3/` | conftest + test_adapter (27) + test_synthetic (8) + test_decision (8) + test_training (11) + test_fallback_backbone (31) | 85 pass |
 
-## Calibration — IMPORTANT methodological point
-MODMA labels are per subject (one PHQ-9 per person), so every window of a patient has the same
-label. Training the adapter on a patient's first 20% WITH their label and testing on their last
-80% leaks the answer and gives meaningless ~100% accuracy. Therefore:
-1. **Population stage (supervised):** train the adapter on training subjects' features
-   (leave-one-subject-out). This gives the "pre-personalization" model.
-2. **Patient calibration (label-free):** on the held-out patient's first 20% of windows, adapt
-   only normalization-type parameters — per-feature input scale/shift and/or V_th, β — so the
-   hidden/output firing rates match the population targets (spike-domain rate normalization,
-   prevents saturation/silence). No labels used.
-3. **Evaluate** on the remaining 80%: compare pre- vs post-calibration macro-F1 across subjects.
-Any supervised per-patient fine-tuning experiment must be clearly labelled and never used as the
-headline result. Confirm this protocol with the supervisor; record it in `docs/decision_log.md`.
+## Fixed design decisions (do not change without asking me)
+- Per-neuron learnable β (init 0.9) and V_th (init 1.0); snnTorch `Leaky`, atan surrogate,
+  subtract reset. U[t] (membrane) is STATE, never saved, reset to zero for every window.
+- Boundaries batch-first `[B, T, …]`; time-first only inside `_simulate`.
+- Loss: snnTorch `mse_count_loss(correct_rate=0.8, incorrect_rate=0.2)` on time-first spikes.
+- After EVERY parameter update call `adapter.constrain_parameters()`: β clamped to [0, 1],
+  V_th clamped to ≥ `threshold_min` (0.1). No upper limit on V_th.
+- Decision rule `decide()`: most output spikes wins; ties (incl. all-zero) go to the highest max
+  output membrane among the tied classes; remaining exact tie → lowest index. `silent` = no output
+  spikes. `forward()` return is unchanged and contract-valid.
+- Optimiser holds ONLY adapter parameters (`check_optimizer_excludes`); backbone `.freeze()`d and
+  run under `torch.no_grad()`; features computed once with `compute_features`.
+- Splits are always by subject (one label per subject, as in MODMA), never by window.
+- Fallback backbone (M3 decisions a–e): hard k-WTA (k = 16) in fit and extract; additive pair STDP,
+  hard bounds [0, 1] + L1 normalisation; intrinsic plasticity to 16/256 (floor 0.1), frozen after
+  fit; binary output spikes, T' = T; dt 4 ms, τ_pre/post 20 ms, τ_mem 40 ms, 3 fit epochs.
+- The fallback is fitted ONLY on training subjects' spikes (`experiment.build_backbone`), then frozen.
 
-## Fallback STDP backbone (target)
-- Implemented in plain PyTorch under `torch.no_grad()` (no BindsNET — unmaintained, version clashes).
-- Input spikes `[B,T,C_spk]` → excitatory LIF layer (256 neurons) with trace-based pair STDP
-  (tau_pre/tau_post, a_plus/a_minus from config), lateral inhibition / winner-take-all,
-  weight normalization, adaptive thresholds to keep neurons from dying or dominating.
-- Unsupervised: `stdp_fit(spikes)` uses no labels. After fitting, weights are frozen and
-  `extract()` returns output spikes (or rates) `[B,T',256]`.
+## Calibration (Milestone 4) — methodological rule
+MODMA has one PHQ-9 label per subject, so supervised fine-tuning on a patient's first 20% and
+testing on their last 80% leaks the label. Therefore:
+1. Population stage (supervised, training subjects only) = the pre-personalisation model.
+2. Patient calibration on the held-out patient's first 20% of windows — **no labels**: adjust only
+   V_th / β (and optionally per-feature input scale/shift) so hidden/output firing rates match the
+   population targets (0.8 / 0.2 output targets), reusing `constrain_parameters()`.
+3. Evaluate on the remaining 80%: pre- vs post-calibration macro-F1 per subject.
+Status: "Pending supervisor confirmation" in `docs/decision_log.md`.
 
-## Profile export
-- Save only adapter state (and calibration parameters), cast to float16, serialise with
-  `torch.save` to bytes, encrypt with AES-256-GCM (`cryptography`), write
-  `patient_<id>_adapter.pt` under `common.paths.PROFILE_DIR`. Never commit profiles or keys.
+## Fallback STDP backbone (Milestone 3) — as built
+Plain PyTorch under `torch.no_grad()` (no BindsNET). Spikes `[B,T,C_spk]` → 256 excitatory LIF
+neurons (subtract reset) with trace-based pair STDP (tau_pre/tau_post 20 ms, a_plus 0.01,
+a_minus 0.012), hard k-WTA (16 of 256 per step), L1 weight normalisation, intrinsic plasticity.
+`stdp_fit(spikes, epochs, batch_size)` has no labels argument; after `freeze()` it refuses to run
+and `extract()` returns binary `[B,T,256]` without changing anything. Lesson from M2, now measured
+for every backbone by `feature_health`: features must vary between windows; check silent neurons,
+duplicates and a linear probe. Result (synthetic): about the same as ToyBackbone (5-seed mean
+0.705 vs 0.692), so the adapter no longer depends on C2. Trainable ratio < 5% is NOT met (0.72;
+≈ 0.20 on MODMA) and the backbone is deliberately not inflated (see reports/M3_report.md).
 
-## Evaluation targets (from the proposal)
-| Metric | Target |
-|---|---|
-| Macro-F1 (3 classes) | ≥ 0.88 (ambitious — MODMA has few subjects per class; report honestly) |
-| Accuracy gain post- vs pre-calibration | ≥ 10 percentage points |
-| Calibration time | ≤ 2 min on CPU |
-| Inference latency | < 200 ms per window on CPU (1–4 threads) |
-| Profile size | ~48 KB |
-| Trainable ratio | < 5% |
-| Cross-backbone | adapter works unchanged on primary and fallback backbones |
-Statistics: paired t-test and Wilcoxon signed-rank on per-subject scores (p < 0.05).
-Baselines: unadapted adapter, full-model fine-tuning, MODMA literature benchmarks.
+## Commands
+```bash
+source .venv/bin/activate
+pytest tests/c3                                     # 85 passed (~9–10 s)
+pytest                                              # stops: 2 collection errors in C2/C4 test files
+pytest --continue-on-collection-errors              # 236 passed, 2 errors (20 Dec 2026)
+python scripts/c3_toy_train.py                      # toy backbone: 0.792 / 0.787 (~17 s on M1)
+python scripts/c3_toy_train.py --backbone fallback  # STDP fallback: 0.783 / 0.779
+python scripts/c3_compare_backbones.py              # 5 seed pairs × 2 backbones (~3 min)
+```
 
 ## Working style
-- Build in small steps; each step ends with passing tests in `tests/c3/`.
-- Use synthetic tensors (random spikes/features) for tests — real MODMA data is not available yet.
-- Docstrings state tensor shapes. Read hyper-parameters from `configs/c3_adapter.yaml`.
+- Small steps; each ends with passing tests in `tests/c3/` (keep the C3 suite fast, < ~15 s).
+- Synthetic tensors in tests. MODMA is with the team (C1), not yet on the owner's Mac
+  (`SNN_DATA_ROOT` unset).
+- Docstrings state tensor shapes; hyper-parameters come from `configs/c3_adapter.yaml`.
 - Explain non-obvious design choices in comments — I must defend this code in the viva.
-- After finishing a step, suggest a commit message prefixed `c3:`.
-
-## Milestones
-1. `PersonalSNNAdapter` + tests (shapes, contract, gradients reach only adapter params, frozen backbone untouched).
-2. Toy end-to-end run on synthetic data: frozen dummy backbone → adapter → training loop → metrics.
-3. `STDPFallbackBackbone` + tests (contract, STDP changes weights without labels, firing rates sane).
-4. Population training + label-free patient calibration (`calibration.py`) + tests.
-5. Encrypted fp16 profile export/import (`profile_io.py`) + size test.
-6. Profiling script (`scripts/c3_profile.py`): latency, size, trainable ratio.
-7. MODMA experiments with LOSO once the shared data loader exists.
+- Before coding a milestone: show a plan and surface design decisions as options with pros/cons
+  and a recommendation, then wait for my choice.
+- After each step: suggest a commit message prefixed `c3:` and update PROGRESS.md.
+- Explain things to me in simple English.

@@ -10,6 +10,8 @@ Visual, interactive showcase for the Population SNN Backbone:
 
 from __future__ import annotations
 
+import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -178,6 +180,30 @@ def _render_prototype(results: Path, ckpt_dir: Path) -> None:
         with st.spinner("Simulating temporal reservoir dynamics..."):
             T = 250  # 1.0 second window (4ms time step)
             eff_res = 128
+            loaded_state: dict[str, Any] | None = None
+            ckpt_mismatch_msg: str | None = None
+
+            if selected_ckpt:
+                try:
+                    raw_st = torch.load(ckpt_dir / selected_ckpt, map_location="cpu", weights_only=False)
+                    state = raw_st["model_state_dict"] if (isinstance(raw_st, dict) and "model_state_dict" in raw_st) else raw_st
+                    ckpt_in_ch = raw_st.get("n_input_channels") if isinstance(raw_st, dict) else None
+                    if ckpt_in_ch is None and "input_proj.weight" in state:
+                        ckpt_in_ch = int(state["input_proj.weight"].shape[1])
+                    ckpt_res = raw_st.get("reservoir_size") if isinstance(raw_st, dict) else None
+                    if ckpt_res is None and "w_rec" in state:
+                        ckpt_res = int(state["w_rec"].shape[0])
+
+                    if ckpt_in_ch is None or ckpt_in_ch == n_in:
+                        eff_res = int(ckpt_res or eff_res)
+                        loaded_state = state
+                    else:
+                        ckpt_mismatch_msg = (
+                            f"Checkpoint `{selected_ckpt}` expects {ckpt_in_ch} input channels, "
+                            f"so initialized weights are used for this {n_in}-channel profile."
+                        )
+                except Exception:
+                    pass
 
             model = GlobalSNNBackbone(
                 n_input_channels=n_in,
@@ -186,14 +212,14 @@ def _render_prototype(results: Path, ckpt_dir: Path) -> None:
                 n_classes=2,
             )
 
-            # Load checkpoint if available
-            if selected_ckpt and is_mumtaz:
+            if loaded_state is not None:
                 try:
-                    raw_st = torch.load(ckpt_dir / selected_ckpt, map_location="cpu", weights_only=False)
-                    state = raw_st["model_state_dict"] if (isinstance(raw_st, dict) and "model_state_dict" in raw_st) else raw_st
-                    model.load_state_dict(state, strict=False)
+                    model.load_state_dict(loaded_state, strict=False)
                 except Exception:
                     pass
+
+            if ckpt_mismatch_msg:
+                st.info(ckpt_mismatch_msg, icon=":material/info:")
 
             # Prepare input tensor
             if has_cache and "MDD_S13" in input_source:
@@ -212,14 +238,19 @@ def _render_prototype(results: Path, ckpt_dir: Path) -> None:
                 x = (torch.rand(1, T, n_in) < 0.15).float()
 
             model.eval()
+            t_start = time.perf_counter()
             with torch.no_grad():
                 logits, preds, aux = model.forward_classify(x)
+            live_ms = (time.perf_counter() - t_start) * 1000.0
 
             res_spikes = aux["res_spikes"][0].cpu().numpy()
             res_mems = aux["res_mems"][0].cpu().numpy()
             synops = aux.get("total_synops", 0)
             sparsity = aux.get("spike_sparsity", 0.85) * 100.0
             conf = aux.get("confidence_pct", torch.tensor([50.0]))[0].item()
+            rate_hz = float(aux.get("res_rate_hz", 0.0))
+            dense_macs = float(T * (n_in * eff_res + eff_res * eff_res))
+            energy_ratio = (dense_macs * 4.6) / (max(1.0, float(synops)) * 0.9)
             pred_class = "Major Depressive Disorder (MDD)" if preds[0].item() == 1 else "Healthy Control (HC)"
 
             # Result highlight badge
@@ -230,7 +261,8 @@ def _render_prototype(results: Path, ckpt_dir: Path) -> None:
                     <span style="font-size: 1.15rem; font-weight: 600;">Prediction: <span style="color: {badge_color};">{pred_class}</span></span>
                     &nbsp;&nbsp;|&nbsp;&nbsp;<b>Calibrated Confidence:</b> {conf:.1f}%
                     &nbsp;&nbsp;|&nbsp;&nbsp;<b>Spike Sparsity:</b> {sparsity:.1f}%
-                    &nbsp;&nbsp;|&nbsp;&nbsp;<b>SynOps:</b> {synops:,} ops
+                    &nbsp;&nbsp;|&nbsp;&nbsp;<b>Mean Rate:</b> {rate_hz:.1f} Hz
+                    &nbsp;&nbsp;|&nbsp;&nbsp;<b>SynOps:</b> {synops:,} ({energy_ratio:.1f}x energy savings, {live_ms:.1f} ms CPU)
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -270,6 +302,41 @@ def _render_prototype(results: Path, ckpt_dir: Path) -> None:
             plt.close(fig)
 
     st.divider()
+
+    # Dynamic Saved Training Reports & Learning Curves (outputs/c2/metrics_*.json)
+    metric_files = sorted(results.glob("metrics_*.json")) if results.is_dir() else []
+    if metric_files:
+        st.markdown("#### Saved SNN Learning Curves & 2-Class Evaluation Reports")
+        selected_report_path = st.selectbox(
+            "Select Saved Run Report (`outputs/c2/`)",
+            metric_files,
+            format_func=lambda p: p.name,
+        )
+        try:
+            rep = json.loads(selected_report_path.read_text(encoding="utf-8"))
+            agg = rep.get("aggregate", {})
+            folds_list = rep.get("folds", [])
+            metric_row({
+                "Dataset / Mode": f"{rep.get('dataset', '?').upper()} · {rep.get('ablation_mode', '?')}",
+                "Mean Accuracy": f"{agg.get('acc', {}).get('mean', 0.0)*100:.2f}%",
+                "Macro-F1": f"{agg.get('f1', {}).get('mean', 0.0):.3f}",
+                "Subject Acc": f"{agg.get('subject_acc', {}).get('mean', 0.0)*100:.2f}%",
+            })
+            if folds_list and folds_list[0].get("history"):
+                hist_df = pd.DataFrame(folds_list[0]["history"]).set_index("epoch")
+                lc1, lc2 = st.columns(2)
+                with lc1:
+                    st.caption("Fold 1 Training Loss & Validation Accuracy")
+                    cols = [c for c in ("train_loss", "val_acc", "val_f1") if c in hist_df.columns]
+                    st.line_chart(hist_df[cols], height=220)
+                with lc2:
+                    st.caption("Fold 1 Reservoir Firing Rate (Hz)")
+                    rate_cols = [c for c in ("train_rate_hz", "val_rate_hz") if c in hist_df.columns]
+                    if rate_cols:
+                        st.line_chart(hist_df[rate_cols], height=220)
+        except Exception:
+            pass
+        st.divider()
 
     # 4-Way SNN Ablation Benchmark Section
     st.markdown("#### 4-Way Ablation Benchmark Comparison")
