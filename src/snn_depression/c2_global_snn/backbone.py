@@ -40,6 +40,7 @@ class GlobalSNNBackbone(FeatureBackbone):
         self.n_classes = int(n_classes)
         self.dt_ms = float(dt_ms)
         self.gamma = float(gamma)
+        self.spectral_radius = float(spectral_radius)
 
         # Apply ablation settings
         if ablation_mode is not None:
@@ -50,14 +51,9 @@ class GlobalSNNBackbone(FeatureBackbone):
 
         # Recurrent Reservoir Weights W_rec [reservoir_size, reservoir_size]
         rec_weights = torch.empty(self.reservoir_size, self.reservoir_size).normal_(0.0, 1.0 / math.sqrt(self.reservoir_size))
-        try:
-            eigs = torch.linalg.eigvals(rec_weights)
-            max_eig = torch.abs(eigs).max().item()
-            if max_eig > 0:
-                rec_weights = rec_weights * (spectral_radius / max_eig)
-        except Exception:
-            pass
+        rec_weights.fill_diagonal_(0.0)
         self.w_rec = nn.Parameter(rec_weights)
+        self._rescale_recurrent_weights(exact=True)
 
         # Reservoir Neurons 
         if self.neuron_type == "alif":
@@ -134,15 +130,39 @@ class GlobalSNNBackbone(FeatureBackbone):
     def from_config(cls, config: Mapping[str, Any], n_input_channels: int) -> GlobalSNNBackbone:
         # Instantiate backbone from configs
         b_cfg = config.get("backbone", {})
-        return cls(
+        ip_cfg = b_cfg.get("intrinsic_plasticity", True)
+        stdp_cfg = b_cfg.get("stdp", True)
+        backbone = cls(
             n_input_channels=n_input_channels,
-            reservoir_size=b_cfg.get("reservoir_size") or 256,
+            reservoir_size=int(b_cfg.get("reservoir_size") or 128),
             neuron_type=b_cfg.get("neuron", "alif"),
-            use_ip=b_cfg.get("intrinsic_plasticity", {}).get("enabled", True) if isinstance(b_cfg.get("intrinsic_plasticity"), dict) else bool(b_cfg.get("intrinsic_plasticity", True)),
-            use_stdp=b_cfg.get("stdp", {}).get("enabled", True) if isinstance(b_cfg.get("stdp"), dict) else bool(b_cfg.get("stdp", True)),
-            n_classes=b_cfg.get("n_classes", 2),
+            use_ip=ip_cfg.get("enabled", True) if isinstance(ip_cfg, dict) else bool(ip_cfg),
+            use_stdp=stdp_cfg.get("enabled", True) if isinstance(stdp_cfg, dict) else bool(stdp_cfg),
+            spectral_radius=float(b_cfg.get("spectral_radius", 0.95)),
+            dt_ms=float(b_cfg.get("dt_ms", 4.0)),
+            n_classes=int(b_cfg.get("n_classes", 2)),
             gamma=float(b_cfg.get("gamma", 10.0)),
+            ablation_mode=b_cfg.get("ablation_mode"),
         )
+        if isinstance(ip_cfg, dict):
+            backbone.ip = HomeostaticIntrinsicPlasticity(
+                target_hz_min=float(ip_cfg.get("target_hz_min", 10.0)),
+                target_hz_max=float(ip_cfg.get("target_hz_max", 35.0)),
+                eta_ip=float(ip_cfg.get("eta_ip", 0.005)),
+            )
+        if isinstance(stdp_cfg, dict) and backbone.stdp_layer is not None:
+            backbone.stdp_layer = STDPLayer(
+                in_features=backbone.reservoir_size,
+                out_features=backbone.reservoir_size,
+                tau_pre_ms=float(stdp_cfg.get("tau_pre_ms", 20.0)),
+                tau_post_ms=float(stdp_cfg.get("tau_post_ms", 20.0)),
+                dt_ms=backbone.dt_ms,
+                a_plus=float(stdp_cfg.get("a_plus", 0.01)),
+                a_minus=float(stdp_cfg.get("a_minus", 0.012)),
+                lr_stdp=float(stdp_cfg.get("lr_stdp", 0.005)),
+                lateral_inhibition=float(stdp_cfg.get("lateral_inhibition", 0.5)),
+            )
+        return backbone
 
     def extract(self, spikes: Tensor) -> Tensor:
         check_spike_train(spikes)
@@ -211,6 +231,8 @@ class GlobalSNNBackbone(FeatureBackbone):
         total_elements = batch_size * n_steps * self.reservoir_size
         total_spikes_fired = res_spikes_tensor.sum().item()
         sparsity = 1.0 - (total_spikes_fired / float(total_elements)) if total_elements > 0 else 0.0
+        window_dur_sec = max(1e-6, n_steps * (self.dt_ms / 1000.0))
+        res_rate_hz = total_spikes_fired / max(1e-6, batch_size * window_dur_sec * self.reservoir_size)
 
         aux_traces = {
             "res_spikes": res_spikes_tensor,
@@ -219,6 +241,7 @@ class GlobalSNNBackbone(FeatureBackbone):
             "synops_per_window": total_synops / float(batch_size) if batch_size > 0 else 0,
             "spike_sparsity": sparsity,
             "sparsity": sparsity,
+            "res_rate_hz": res_rate_hz,
             "total_spikes": total_spikes_fired,
         }
 
@@ -298,19 +321,40 @@ class GlobalSNNBackbone(FeatureBackbone):
         return {}
 
     @torch.no_grad()
-    def fit_stdp(self, spikes: Tensor) -> None:
-        # Unsupervised STDP training step on a batch of spike trains 
+    def _rescale_recurrent_weights(self, exact: bool = False) -> None:
+        """Keep recurrent weights zero-diagonal and bounded to target spectral radius."""
+        self.w_rec.data.fill_diagonal_(0.0)
+        try:
+            eigs = torch.linalg.eigvals(self.w_rec.data)
+            max_eig = torch.abs(eigs).max().item()
+            if max_eig > 0 and (exact or max_eig > self.spectral_radius):
+                self.w_rec.data.mul_(self.spectral_radius / max_eig)
+        except Exception:
+            pass
+
+    @torch.no_grad()
+    def fit_stdp(
+        self,
+        spikes: Tensor,
+        *,
+        update_recurrent: bool = True,
+        rec_lr: float = 0.002,
+    ) -> None:
+        """Unsupervised pair-STDP update on both recurrent reservoir and STDP layer."""
         if self.stdp_layer is None:
             return
         batch_size, n_steps, _ = spikes.shape
         device = spikes.device
-        if isinstance(self.reservoir_neuron, ALIFNeuron):
-            res_state = self.reservoir_neuron.init_state(batch_size, device)
-        else:
-            res_state = self.reservoir_neuron.init_state(batch_size, device)
+        res_state = self.reservoir_neuron.init_state(batch_size, device)
         s_res_prev = torch.zeros(batch_size, self.reservoir_size, device=device)
+        rec_trace = torch.zeros(batch_size, self.reservoir_size, device=device)
         feedforward = self.input_proj(spikes)
         stdp_traces = self.stdp_layer.init_traces(batch_size, device)
+
+        dw_rec_accum = torch.zeros_like(self.w_rec.data) if update_recurrent else None
+        alpha_rec = self.stdp_layer.alpha_pre
+        a_plus = self.stdp_layer.a_plus
+        a_minus = self.stdp_layer.a_minus
 
         for t in range(n_steps):
             i_in = feedforward[:, t, :]
@@ -319,5 +363,17 @@ class GlobalSNNBackbone(FeatureBackbone):
                 s_res, res_state, _ = self.reservoir_neuron.step(i_in + i_rec, res_state)
             else:
                 s_res, res_state = self.reservoir_neuron.step(i_in + i_rec, res_state)
+
+            if update_recurrent and self.training and dw_rec_accum is not None:
+                rec_trace = alpha_rec * rec_trace + s_res_prev
+                ltp = torch.matmul(s_res.t(), rec_trace)
+                ltd = torch.matmul(rec_trace.t(), s_res_prev)
+                dw_rec_accum.add_((a_plus * ltp - a_minus * ltd) / float(max(1, batch_size)))
+
             s_res_prev = s_res
             _, stdp_traces = self.stdp_layer.step(s_res, stdp_traces, learn=True)
+
+        if update_recurrent and self.training and dw_rec_accum is not None:
+            self.w_rec.data.add_(rec_lr * (dw_rec_accum / float(max(1, n_steps))))
+            self.w_rec.data.clamp_(-1.0, 1.0)
+            self._rescale_recurrent_weights()

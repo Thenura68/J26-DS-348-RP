@@ -54,6 +54,28 @@ def test_forward_classify_and_synops():
     assert (aux["confidence_pct"] >= 0.0).all() and (aux["confidence_pct"] <= 100.0).all()
     assert "total_synops" in aux and aux["total_synops"] > 0
     assert "spike_sparsity" in aux and 0.0 <= aux["spike_sparsity"] <= 1.0
+    assert "res_rate_hz" in aux and aux["res_rate_hz"] >= 0.0
+
+
+def test_fit_stdp_updates_recurrent_and_preserves_spectral_radius():
+    backbone = GlobalSNNBackbone(
+        n_input_channels=16,
+        reservoir_size=24,
+        spectral_radius=0.95,
+        ablation_mode="full_engine",
+    )
+    backbone.train()
+    w_rec_before = backbone.w_rec.detach().clone()
+    assert torch.allclose(torch.diag(w_rec_before), torch.zeros(24))
+
+    spikes = (torch.rand(4, 30, 16) > 0.7).float()
+    backbone.fit_stdp(spikes, update_recurrent=True, rec_lr=0.05)
+
+    w_rec_after = backbone.w_rec.detach()
+    assert torch.allclose(torch.diag(w_rec_after), torch.zeros(24))
+    assert not torch.equal(w_rec_before, w_rec_after)
+    max_eig = torch.abs(torch.linalg.eigvals(w_rec_after)).max().item()
+    assert max_eig <= backbone.spectral_radius + 1e-4
 
 
 def test_c4_trace_extraction():
