@@ -1,4 +1,4 @@
-"""C1 → C2 handover: encode a patient's whole recording with thresholds from its first 20%.
+"""C1 → C2/C3 handover: encode a patient's whole recording with thresholds from its first 20%.
 
 The encoder is the one recorded in the patient's profile, i.e. C1's main encoder
 (``main_encoder``; patient-adaptive Step-Forward) unless the profile says otherwise.
