@@ -1,8 +1,14 @@
-# C1 → C2 usage note: getting spike trains from the encoder
+# C1 → C2 / C3 fallback usage note: getting spike trains from the encoder
 
 Status: 2026-10-27 (encoder switched to adaptive Step-Forward). **Provisional:** the window length (currently 2 s, so `T = 500`) is
 still an open team decision. If it changes, `T` changes and this note will be updated;
 nothing else in the interface changes.
+
+The C1 exports are shaped for the C3 fallback backbone: `[N, T, 256]` binary spikes,
+with the calibration/evaluation boundary available from `load_exported_spikes()`.
+`spikes_manifest.json` also provides each subject's group and severity target. The C3
+fallback implementation exists; the C3 owner is responsible for connecting this C1
+loader and metadata to C3's real-data pipeline.
 
 ## 1. What C1 gives you
 
