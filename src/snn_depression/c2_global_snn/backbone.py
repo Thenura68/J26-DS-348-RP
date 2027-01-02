@@ -201,16 +201,11 @@ class GlobalSNNBackbone(FeatureBackbone):
         stdp_spikes_list = []
 
         feedforward_curr = self.input_proj(spikes)
-        total_synops = 0
 
         for t in range(n_steps):
             i_in = feedforward_curr[:, t, :]
             i_rec = torch.matmul(s_res_prev, self.w_rec.t())
             current = i_in + i_rec
-
-            spikes_in_count = spikes[:, t, :].sum().item()
-            spikes_rec_count = s_res_prev.sum().item()
-            total_synops += int(spikes_in_count * self.reservoir_size + spikes_rec_count * self.reservoir_size)
 
             if isinstance(self.reservoir_neuron, ALIFNeuron):
                 s_res, res_state, _ = self.reservoir_neuron.step(current, res_state)
@@ -229,6 +224,9 @@ class GlobalSNNBackbone(FeatureBackbone):
 
         res_spikes_tensor = torch.stack(res_spikes_list, dim=1)
         res_mems_tensor = torch.stack(res_mems_list, dim=1)
+        spikes_in_count = spikes.sum().item()
+        spikes_rec_count = res_spikes_tensor[:, :-1, :].sum().item() if n_steps > 1 else 0.0
+        total_synops = int(round((spikes_in_count + spikes_rec_count) * self.reservoir_size))
 
         if self.stdp_layer is not None:
             stdp_spikes_tensor = torch.stack(stdp_spikes_list, dim=1)

@@ -17,6 +17,7 @@ from torch import Tensor
 from snn_depression.c1_encoding.calibration import ThresholdSettings, compute_threshold_profile
 from snn_depression.c1_encoding.encoder import AdaptiveThresholdEncoder
 from snn_depression.c2_global_snn.backbone import GlobalSNNBackbone
+import snn_depression.data.modma as modma_data
 from snn_depression.common.contracts import check_spike_train
 from snn_depression.common.labels import subject_targets
 from snn_depression.common.paths import DATA_ROOT, component_output_dir
@@ -222,7 +223,7 @@ def pretrain_stdp_unsupervised(
         perm = torch.randperm(n_samples)
         for start in range(0, n_samples, batch_size):
             idx = perm[start : start + batch_size]
-            bx = x_train[idx].to(dev)
+            bx = x_train[idx].to(dev).float()
             backbone.fit_stdp(bx)
             backbone.constrain_parameters()
 
@@ -285,7 +286,7 @@ def train_one_epoch(
 
     for start in range(0, n_samples, cfg.batch_size):
         idx = perm[start : start + cfg.batch_size]
-        bx = x_train[idx].to(device)
+        bx = x_train[idx].to(device).float()
         if cfg.spike_dropout > 0.0:
             bx = bx * (torch.rand_like(bx) > cfg.spike_dropout).to(bx.dtype)
         by = y_train[idx].to(device)
@@ -386,7 +387,7 @@ def evaluate_backbone(
     total_seen = 0
 
     for start in range(0, len(x_eval), batch_size):
-        bx = x_eval[start : start + batch_size].to(dev)
+        bx = x_eval[start : start + batch_size].to(dev).float()
         _, preds, aux = backbone.forward_classify(bx)
         bs = bx.shape[0]
         window_sec = bx.shape[1] * (backbone.dt_ms / 1000.0)
@@ -516,80 +517,119 @@ def make_synthetic_binary_dataset(
     }
 
 
+def _resolve_modma_root(data_dir: Path | None = None) -> Path:
+    """Locate the single 128-ch resting MODMA folder without tripping over ERP/3-ch workbooks."""
+    bases = [p for p in (data_dir, DATA_ROOT) if p is not None]
+    for base in bases:
+        candidates = (
+            base / "raw" / "modma",
+            base / "EEG_128channels_resting_lanzhou_2015" / "EEG_128channels_resting_lanzhou_2015",
+            base / "EEG_128channels_resting_lanzhou_2015",
+            base / "MODMA" / "EEG_128channels_resting_lanzhou_2015" / "EEG_128channels_resting_lanzhou_2015",
+            base / "MODMA" / "EEG_128channels_resting_lanzhou_2015",
+            base / "MODMA",
+            base,
+        )
+        for cand in candidates:
+            if not cand.is_dir():
+                continue
+            workbooks = [
+                p
+                for p in cand.rglob("*.xlsx")
+                if "subjects_information" in p.name.casefold()
+                and "128" in p.name.casefold()
+                and "erp" not in p.name.casefold()
+            ]
+            if len(workbooks) == 1:
+                return workbooks[0].parent
+    return data_dir or DATA_ROOT
+
+
 def _build_modma_binary_dataset(
     *,
+    data_dir: Path | None = None,
     k: float = 1.0,
     window_sec: float = 2.0,
     calibration_fraction: float = 0.2,
     max_subjects: int | None = None,
 ) -> dict[str, Any]:
     """Preprocess and encode MODMA 128-ch EEG into dual-binary spikes with 2-class (HC/MDD) labels."""
-    subject_ids = list_modma_subjects()
-    if max_subjects is not None:
-        subject_ids = subject_ids[:max_subjects]
+    modma_root = _resolve_modma_root(data_dir)
+    prev_data_root = modma_data.DATA_ROOT
+    modma_data.DATA_ROOT = modma_root
+    try:
+        subject_ids = list_modma_subjects()
+        if max_subjects is not None:
+            subject_ids = subject_ids[:max_subjects]
 
-    settings = ThresholdSettings(
-        include_mean=True,
-        minimum_threshold=1.0e-6,
-        minimum_signal_std=1.0e-8,
-        minimum_derivative_std=1.0e-8,
-    )
-
-    labels: dict[str, int] = {}
-    cal_spikes_dict: dict[str, Tensor] = {}
-    eval_spikes_dict: dict[str, Tensor] = {}
-    all_spikes_dict: dict[str, Tensor] = {}
-    channel_names: list[str] = []
-
-    for sid in subject_ids:
-        rec = load_modma_subject(sid)
-        # Drop Cz reference row (row 129) and apply Common Average Reference (CAR)
-        eeg_128 = rereference(rec.eeg[:128, :], method="average")
-        ch_names = rec.channel_names[:128]
-        channel_names = ch_names
-
-        filtered = bandpass_filter(eeg_128, fs=rec.fs, low=0.5, high=45.0, order=4)
-        n_samples = filtered.shape[1]
-        split_sample = int(round(n_samples * calibration_fraction))
-        cal_data = filtered[:, :split_sample]
-        eval_data = filtered[:, split_sample:]
-
-        mean = cal_data.mean(axis=-1, keepdims=True)
-        std = np.where(cal_data.std(axis=-1, keepdims=True) < 1e-8, 1.0, cal_data.std(axis=-1, keepdims=True))
-        cal_win = make_windows((cal_data - mean) / std, fs=rec.fs, window_sec=window_sec)
-        eval_win = make_windows((eval_data - mean) / std, fs=rec.fs, window_sec=window_sec)
-
-        limit = calibration_artifact_limit(cal_win, 10.0)
-        cal_keep = within_artifact_limit(cal_win, limit)
-        eval_keep = within_artifact_limit(eval_win, limit)
-        if not cal_keep.any():
-            cal_keep[:] = True
-        if not eval_keep.any():
-            eval_keep[:] = True
-
-        cal_kept = np.asarray(cal_win[cal_keep], dtype=np.float32)
-        eval_kept = np.asarray(eval_win[eval_keep], dtype=np.float32)
-        cal_sec = cal_kept.shape[0] * (cal_kept.shape[2] / rec.fs)
-        profile = compute_threshold_profile(
-            cal_kept,
-            ch_names,
-            subject_id=sid,
-            k=k,
-            settings=settings,
-            calibration_seconds=cal_sec,
-            unit="zscore",
+        settings = ThresholdSettings(
+            include_mean=True,
+            minimum_threshold=1.0e-6,
+            minimum_signal_std=1.0e-8,
+            minimum_derivative_std=1.0e-8,
         )
-        encoder = AdaptiveThresholdEncoder.from_profile(profile, polarity_mode="dual_binary")
-        cal_spk = encoder.encode(torch.from_numpy(cal_kept).float())
-        eval_spk = encoder.encode(torch.from_numpy(eval_kept).float())
-        check_spike_train(cal_spk)
-        check_spike_train(eval_spk)
 
-        diag_target, _ = subject_targets(rec.group, int(rec.phq9 or 0))
-        labels[sid] = diag_target
-        cal_spikes_dict[sid] = cal_spk
-        eval_spikes_dict[sid] = eval_spk
-        all_spikes_dict[sid] = torch.cat((cal_spk, eval_spk), dim=0)
+        labels: dict[str, int] = {}
+        cal_spikes_dict: dict[str, Tensor] = {}
+        eval_spikes_dict: dict[str, Tensor] = {}
+        all_spikes_dict: dict[str, Tensor] = {}
+        channel_names: list[str] = []
+
+        for sid in subject_ids:
+            rec = load_modma_subject(sid)
+            # Drop Cz reference row (row 129) and apply Common Average Reference (CAR)
+            eeg_128 = rereference(rec.eeg[:128, :], method="average")
+            ch_names = rec.channel_names[:128]
+            channel_names = ch_names
+
+            filtered = bandpass_filter(eeg_128, fs=rec.fs, low=0.5, high=45.0, order=4)
+            n_samples = filtered.shape[1]
+            split_sample = int(round(n_samples * calibration_fraction))
+            cal_data = filtered[:, :split_sample]
+            eval_data = filtered[:, split_sample:]
+
+            mean = cal_data.mean(axis=-1, keepdims=True)
+            std = np.where(cal_data.std(axis=-1, keepdims=True) < 1e-8, 1.0, cal_data.std(axis=-1, keepdims=True))
+            cal_win = make_windows((cal_data - mean) / std, fs=rec.fs, window_sec=window_sec)
+            eval_win = make_windows((eval_data - mean) / std, fs=rec.fs, window_sec=window_sec)
+
+            limit = calibration_artifact_limit(cal_win, 10.0)
+            cal_keep = within_artifact_limit(cal_win, limit)
+            eval_keep = within_artifact_limit(eval_win, limit)
+            if not cal_keep.any():
+                cal_keep[:] = True
+            if not eval_keep.any():
+                eval_keep[:] = True
+
+            cal_kept = np.asarray(cal_win[cal_keep], dtype=np.float32)
+            eval_kept = np.asarray(eval_win[eval_keep], dtype=np.float32)
+            cal_sec = cal_kept.shape[0] * (cal_kept.shape[2] / rec.fs)
+            profile = compute_threshold_profile(
+                cal_kept,
+                ch_names,
+                subject_id=sid,
+                k=k,
+                settings=settings,
+                calibration_seconds=cal_sec,
+                unit="zscore",
+            )
+            encoder = AdaptiveThresholdEncoder.from_profile(profile, polarity_mode="dual_binary")
+            cal_spk = encoder.encode(torch.from_numpy(cal_kept).float())
+            eval_spk = encoder.encode(torch.from_numpy(eval_kept).float())
+            check_spike_train(cal_spk)
+            check_spike_train(eval_spk)
+
+            # Store 256-channel MODMA spikes as uint8 sharing one storage per subject
+            # (~1.0 GB instead of ~8.1 GB float32) and cast to float32 per batch.
+            n_cal = cal_spk.shape[0]
+            all_spk = torch.cat((cal_spk, eval_spk), dim=0).to(torch.uint8)
+            diag_target, _ = subject_targets(rec.group, int(rec.phq9 or 0))
+            labels[sid] = diag_target
+            cal_spikes_dict[sid] = all_spk[:n_cal]
+            eval_spikes_dict[sid] = all_spk[n_cal:]
+            all_spikes_dict[sid] = all_spk
+    finally:
+        modma_data.DATA_ROOT = prev_data_root
 
     return {
         "subjects": sorted(labels.keys()),
@@ -649,7 +689,7 @@ def load_binary_spike_dataset(
             data_dir=data_dir, condition="restEC", k=k, window_sec=window_sec, max_subjects=max_subjects
         )
     else:
-        ds = _build_modma_binary_dataset(k=k, window_sec=window_sec, max_subjects=max_subjects)
+        ds = _build_modma_binary_dataset(data_dir=data_dir, k=k, window_sec=window_sec, max_subjects=max_subjects)
 
     if cache and max_subjects is None:
         _save_cache_safely(ds, cache_file)
@@ -666,12 +706,19 @@ def _flatten_subject_windows(
     ys: list[int] = []
     window_subjects: list[str] = []
     for sid in subject_list:
-        spk = spikes_map[sid].float()
+        spk = spikes_map[sid]
         xs.append(spk)
         lbl = int(labels_map[sid])
         ys.extend([lbl] * len(spk))
         window_subjects.extend([sid] * len(spk))
     return torch.cat(xs, dim=0), torch.tensor(ys, dtype=torch.long), window_subjects
+
+
+def _atomic_torch_save(obj: Any, path: Path) -> None:
+    """Write checkpoint atomically so disconnects never corrupt existing state."""
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp_path)
+    tmp_path.replace(path)
 
 
 def run_kfold_experiment(
@@ -681,16 +728,18 @@ def run_kfold_experiment(
     dataset_name: str = "custom",
     output_dir: Path | None = None,
     resume: bool = True,
+    folds_to_run: Sequence[int] | None = None,
     device: str | torch.device | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Run subject-wise stratified K-fold SNN training and evaluation."""
+    """Run subject-wise stratified K-fold SNN training with per-epoch & per-fold resume."""
     set_seed(cfg.seed)
     dev = resolve_device(device)
 
     out_root = output_dir or component_output_dir("c2")
     ckpt_dir = out_root / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    selected_folds = {int(f) for f in folds_to_run} if folds_to_run is not None else None
 
     subjects: list[str] = list(dataset["subjects"])
     labels_map: dict[str, int] = dataset["labels"]
@@ -713,6 +762,7 @@ def run_kfold_experiment(
     for fold_info in folds:
         f_idx = int(fold_info["fold"])
         comp_file = ckpt_dir / f"{dataset_name}_{cfg.ablation_mode}_fold_{f_idx}_completed.pt"
+        resume_file = ckpt_dir / f"{dataset_name}_{cfg.ablation_mode}_fold_{f_idx}_resume.pt"
 
         if resume and comp_file.exists():
             saved = torch.load(comp_file, map_location="cpu", weights_only=False)
@@ -726,6 +776,11 @@ def run_kfold_experiment(
             if saved["metrics"]["f1"] > best_overall_f1:
                 best_overall_f1 = saved["metrics"]["f1"]
                 best_overall_state = saved["model_state_dict"]
+            continue
+
+        if selected_folds is not None and f_idx not in selected_folds:
+            if verbose:
+                print(f"[Fold {f_idx}/{cfg.n_splits}] Deferred (selected folds={sorted(selected_folds)})")
             continue
 
         if verbose:
@@ -749,16 +804,6 @@ def run_kfold_experiment(
             beta_ad_min=cfg.beta_ad_min,
         ).to(dev)
 
-        # Phase 1: Unsupervised STDP pre-training
-        stdp_stats = pretrain_stdp_unsupervised(
-            backbone,
-            x_train,
-            epochs=cfg.stdp_pretrain_epochs,
-            batch_size=cfg.batch_size,
-            device=dev,
-        )
-
-        # Phase 2: Supervised SuperSpike BPTT + Homeostatic IP
         class_weights = compute_class_weights(y_train, n_classes=2) if cfg.class_weighted else None
         optimizer = build_optimizer(backbone, cfg)
         scheduler = (
@@ -767,13 +812,45 @@ def run_kfold_experiment(
             else None
         )
 
+        start_epoch = 1
+        stdp_stats: dict[str, float] = {}
         history: list[dict[str, float]] = []
         best_fold_f1 = -1.0
         best_fold_state: dict[str, Tensor] | None = None
         best_fold_metrics: dict[str, Any] = {}
         stale_epochs = 0
 
-        for epoch in range(1, cfg.max_epochs + 1):
+        if resume and resume_file.exists():
+            ep_ckpt = torch.load(resume_file, map_location="cpu", weights_only=False)
+            backbone.load_state_dict({k: v.to(dev) for k, v in ep_ckpt["model_state_dict"].items()})
+            optimizer.load_state_dict(ep_ckpt["optimizer_state_dict"])
+            if scheduler is not None and ep_ckpt.get("scheduler_state_dict") is not None:
+                scheduler.load_state_dict(ep_ckpt["scheduler_state_dict"])
+            start_epoch = int(ep_ckpt.get("epoch", 0)) + 1
+            stdp_stats = dict(ep_ckpt.get("stdp_stats", {}))
+            history = list(ep_ckpt.get("history", []))
+            best_fold_f1 = float(ep_ckpt.get("best_fold_f1", -1.0))
+            best_fold_state = ep_ckpt.get("best_fold_state")
+            best_fold_metrics = dict(ep_ckpt.get("best_fold_metrics", {}))
+            if best_fold_metrics:
+                best_fold_metrics["history"] = history
+            stale_epochs = int(ep_ckpt.get("stale_epochs", 0))
+            if verbose:
+                print(
+                    f"  Resuming Fold {f_idx} from Epoch {start_epoch}/{cfg.max_epochs} "
+                    f"(saved best F1={best_fold_f1:.3f})"
+                )
+        else:
+            # Phase 1: Unsupervised STDP pre-training
+            stdp_stats = pretrain_stdp_unsupervised(
+                backbone,
+                x_train,
+                epochs=cfg.stdp_pretrain_epochs,
+                batch_size=cfg.batch_size,
+                device=dev,
+            )
+
+        for epoch in range(start_epoch, cfg.max_epochs + 1):
             train_stats = train_one_epoch(
                 backbone, optimizer, x_train, y_train, cfg, dev, class_weights=class_weights
             )
@@ -811,10 +888,28 @@ def run_kfold_experiment(
                 stale_epochs = 0
             else:
                 stale_epochs += 1
-                if cfg.early_stopping_patience > 0 and stale_epochs >= cfg.early_stopping_patience:
-                    if verbose:
-                        print(f"  Early stopping at epoch {epoch} (best F1={best_fold_f1:.3f})")
-                    break
+
+            _atomic_torch_save(
+                {
+                    "fold": f_idx,
+                    "epoch": epoch,
+                    "model_state_dict": {k: v.detach().cpu() for k, v in backbone.state_dict().items()},
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+                    "stdp_stats": stdp_stats,
+                    "history": history,
+                    "best_fold_f1": best_fold_f1,
+                    "best_fold_state": best_fold_state,
+                    "best_fold_metrics": best_fold_metrics,
+                    "stale_epochs": stale_epochs,
+                },
+                resume_file,
+            )
+
+            if cfg.early_stopping_patience > 0 and stale_epochs >= cfg.early_stopping_patience:
+                if verbose:
+                    print(f"  Early stopping at epoch {epoch} (best F1={best_fold_f1:.3f})")
+                break
 
         if best_fold_state is not None:
             backbone.load_state_dict({k: v.to(dev) for k, v in best_fold_state.items()})
@@ -832,10 +927,12 @@ def run_kfold_experiment(
         fold_results.append(fold_metrics)
 
         if best_fold_state is not None:
-            torch.save(
+            _atomic_torch_save(
                 {"fold": f_idx, "model_state_dict": best_fold_state, "metrics": fold_metrics},
                 comp_file,
             )
+            if resume_file.exists():
+                resume_file.unlink()
             if best_fold_f1 > best_overall_f1:
                 best_overall_f1 = best_fold_f1
                 best_overall_state = best_fold_state
@@ -864,7 +961,7 @@ def run_kfold_experiment(
 
     best_ckpt_path = ckpt_dir / f"global_backbone_{dataset_name}_{cfg.ablation_mode}_best.pt"
     if best_overall_state is not None:
-        torch.save(
+        _atomic_torch_save(
             {
                 "dataset": dataset_name,
                 "ablation_mode": cfg.ablation_mode,
@@ -878,20 +975,37 @@ def run_kfold_experiment(
             best_ckpt_path,
         )
 
+    is_complete = len(fold_results) == cfg.n_splits
     report = {
         "dataset": dataset_name,
         "ablation_mode": cfg.ablation_mode,
         "n_input_channels": n_channels,
         "n_subjects": len(subjects),
         "n_classes": 2,
+        "completed_folds": [int(f["fold"]) for f in fold_results],
+        "is_complete": is_complete,
         "config": asdict(cfg),
         "aggregate": aggregate,
         "folds": fold_results,
         "best_checkpoint": str(best_ckpt_path),
     }
 
-    report_path = out_root / f"metrics_{dataset_name}_{cfg.ablation_mode}.json"
+    report_name = (
+        f"metrics_{dataset_name}_{cfg.ablation_mode}.json"
+        if is_complete
+        else f"metrics_{dataset_name}_{cfg.ablation_mode}_partial.json"
+    )
+    report_path = out_root / report_name
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
+    if is_complete:
+        partial_path = out_root / f"metrics_{dataset_name}_{cfg.ablation_mode}_partial.json"
+        if partial_path.exists():
+            partial_path.unlink()
+    elif verbose:
+        print(
+            f"[C2] Saved partial progress ({len(fold_results)}/{cfg.n_splits} folds) -> {report_path}. "
+            "Run remaining folds later to finalize the full metrics JSON."
+        )
 
     return report

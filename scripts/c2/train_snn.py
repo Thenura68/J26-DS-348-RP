@@ -53,9 +53,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-dir", type=Path, default=None, help="Optional override for dataset root.")
     parser.add_argument("--cache-dir", type=Path, default=None, help="Writable directory for encoded .pt spike caches.")
     parser.add_argument("--output-dir", type=Path, default=None, help="Optional override for output directory.")
-    parser.add_argument("--no-resume", action="store_true", help="Ignore existing completed fold checkpoints.")
+    parser.add_argument("--no-resume", action="store_true", help="Ignore existing completed/epoch checkpoints.")
+    parser.add_argument(
+        "--folds",
+        default="all",
+        help="Comma/space-separated 1-based fold indices to run (e.g. '1,2'), or 'all'.",
+    )
     parser.add_argument("--device", default="auto", help="Compute device: auto, cpu, or cuda.")
     return parser.parse_args()
+
+
+def _parse_folds_arg(raw: str) -> list[int] | None:
+    text = raw.strip().lower()
+    if not text or text == "all":
+        return None
+    parts = [p for chunk in text.split(",") for p in chunk.split() if p]
+    return [int(p) for p in parts]
 
 
 def main() -> None:
@@ -100,16 +113,18 @@ def main() -> None:
         f"spike_channels={dataset.get('spike_channels')} | loss={base_cfg.loss_type}"
     )
 
+    folds_to_run = _parse_folds_arg(args.folds)
     modes = list(ABLATION_MODES) if args.ablation == "all" else [args.ablation]
     for mode in modes:
         mode_cfg = replace(base_cfg, ablation_mode=mode)
-        print(f"\n[C2] Running {mode_cfg.n_splits}-fold CV for mode='{mode}'...")
+        print(f"\n[C2] Running {mode_cfg.n_splits}-fold CV for mode='{mode}' (folds={args.folds})...")
         report = run_kfold_experiment(
             dataset,
             mode_cfg,
             dataset_name=args.dataset,
             output_dir=args.output_dir,
             resume=not args.no_resume,
+            folds_to_run=folds_to_run,
             device=args.device,
         )
         agg = report["aggregate"]
