@@ -9,6 +9,7 @@ import torch
 from snn_depression.c2_global_snn.backbone import GlobalSNNBackbone
 from snn_depression.c2_global_snn.trainer import (
     TrainingConfig,
+    _resolve_modma_root,
     build_optimizer,
     compute_class_weights,
     load_binary_spike_dataset,
@@ -128,6 +129,82 @@ def test_kfold_experiment_trains_saves_strict_checkpoint_and_resumes(tmp_path: P
 
     assert len(report["folds"]) == 2
     assert 0.0 <= report["aggregate"]["acc"]["mean"] <= 1.0
+
+
+def test_epoch_level_resume_and_partial_fold_execution(tmp_path: Path):
+    dataset = load_binary_spike_dataset("synthetic", seed=17)
+    cfg_ep1 = TrainingConfig(
+        reservoir_size=16,
+        ablation_mode="full_engine",
+        stdp_pretrain_epochs=1,
+        max_epochs=1,
+        batch_size=8,
+        n_splits=2,
+        seed=17,
+    )
+    # Run Fold 1 for 1 epoch, then turn its completed checkpoint into a mid-fold resume checkpoint
+    partial_1 = run_kfold_experiment(
+        dataset,
+        cfg_ep1,
+        dataset_name="syn_resume",
+        output_dir=tmp_path,
+        resume=False,
+        folds_to_run=[1],
+        device="cpu",
+        verbose=False,
+    )
+    assert partial_1["is_complete"] is False
+    assert partial_1["completed_folds"] == [1]
+    assert (tmp_path / "metrics_syn_resume_full_engine_partial.json").exists()
+    assert not (tmp_path / "metrics_syn_resume_full_engine.json").exists()
+
+    # Simulate interruption after Epoch 1 of Fold 2 by creating a resume checkpoint
+    ckpt_dir = tmp_path / "checkpoints"
+    comp_fold1 = torch.load(ckpt_dir / "syn_resume_full_engine_fold_1_completed.pt", map_location="cpu", weights_only=False)
+    bb_tmp = GlobalSNNBackbone(n_input_channels=38, reservoir_size=16, ablation_mode="full_engine")
+    opt_tmp = build_optimizer(bb_tmp, cfg_ep1)
+    torch.save(
+        {
+            "fold": 2,
+            "epoch": 1,
+            "model_state_dict": comp_fold1["model_state_dict"],
+            "optimizer_state_dict": opt_tmp.state_dict(),
+            "scheduler_state_dict": None,
+            "stdp_stats": {},
+            "history": comp_fold1["metrics"]["history"],
+            "best_fold_f1": comp_fold1["metrics"]["f1"],
+            "best_fold_state": comp_fold1["model_state_dict"],
+            "best_fold_metrics": comp_fold1["metrics"],
+            "stale_epochs": 0,
+        },
+        ckpt_dir / "syn_resume_full_engine_fold_2_resume.pt",
+    )
+
+    cfg_ep2 = TrainingConfig(
+        reservoir_size=16,
+        ablation_mode="full_engine",
+        stdp_pretrain_epochs=1,
+        max_epochs=2,
+        batch_size=8,
+        n_splits=2,
+        seed=17,
+    )
+    final_rep = run_kfold_experiment(
+        dataset,
+        cfg_ep2,
+        dataset_name="syn_resume",
+        output_dir=tmp_path,
+        resume=True,
+        folds_to_run=[2],
+        device="cpu",
+        verbose=False,
+    )
+    assert final_rep["is_complete"] is True
+    assert final_rep["completed_folds"] == [1, 2]
+    assert len(final_rep["folds"][1]["history"]) == 2
+    assert not (ckpt_dir / "syn_resume_full_engine_fold_2_resume.pt").exists()
+    assert not (tmp_path / "metrics_syn_resume_full_engine_partial.json").exists()
+    assert (tmp_path / "metrics_syn_resume_full_engine.json").exists()
     assert 0.0 <= report["aggregate"]["f1"]["mean"] <= 1.0
     assert 0.0 <= report["aggregate"]["subject_acc"]["mean"] <= 1.0
     assert report["aggregate"]["latency_ms"]["mean"] > 0.0
@@ -177,3 +254,119 @@ def test_load_dataset_uses_custom_cache_dir(tmp_path: Path):
     loaded = load_binary_spike_dataset("mumtaz", cache_dir=tmp_path, seed=11)
     assert loaded["subjects"] == dummy["subjects"]
     assert loaded["spike_channels"] == dummy["spike_channels"]
+
+
+def test_resolve_modma_root_ignores_erp_and_3ch_workbooks(tmp_path: Path):
+    rest_128 = tmp_path / "MODMA" / "EEG_128channels_resting_lanzhou_2015" / "EEG_128channels_resting_lanzhou_2015"
+    rest_3 = tmp_path / "MODMA" / "EEG_3channels_resting_lanzhou_2015" / "EEG_3channels_resting_lanzhou_2015"
+    erp_128 = tmp_path / "MODMA" / "EEG_128channels_ERP_lanzhou_2015" / "EEG_128channels_ERP_lanzhou_2015"
+    for d in (rest_128, rest_3, erp_128):
+        d.mkdir(parents=True, exist_ok=True)
+    (rest_128 / "subjects_information_EEG_128channels_resting_lanzhou_2015.xlsx").touch()
+    (rest_3 / "subjects_information_EEG_3channels_resting_lanzhou_2015.xlsx").touch()
+    (erp_128 / "subjects_information_EEG_128channels_ERP_lanzhou_2015.xlsx").touch()
+
+    assert _resolve_modma_root(tmp_path) == rest_128
+
+
+def test_kfold_experiment_accepts_uint8_spike_storage(tmp_path: Path):
+    dataset = load_binary_spike_dataset("synthetic", seed=13)
+    for k in ("cal_spikes", "eval_spikes", "all_spikes"):
+        dataset[k] = {sid: tensor.to(torch.uint8) for sid, tensor in dataset[k].items()}
+
+    cfg = TrainingConfig(
+        reservoir_size=16,
+        ablation_mode="full_engine",
+        stdp_pretrain_epochs=1,
+        max_epochs=1,
+        batch_size=8,
+        n_splits=2,
+        seed=13,
+    )
+    report = run_kfold_experiment(
+        dataset,
+        cfg,
+        dataset_name="modma_uint8_test",
+        output_dir=tmp_path,
+        resume=False,
+        device="cpu",
+        verbose=False,
+    )
+    assert len(report["folds"]) == 2
+    assert 0.0 <= report["aggregate"]["acc"]["mean"] <= 1.0
+
+
+def test_epoch_level_resume_and_partial_fold_execution(tmp_path: Path):
+    dataset = load_binary_spike_dataset("synthetic", seed=17)
+    cfg_ep1 = TrainingConfig(
+        reservoir_size=16,
+        ablation_mode="full_engine",
+        stdp_pretrain_epochs=1,
+        max_epochs=1,
+        batch_size=8,
+        n_splits=2,
+        seed=17,
+    )
+    # Run Fold 1 for 1 epoch, then turn its completed checkpoint into a mid-fold resume checkpoint
+    partial_1 = run_kfold_experiment(
+        dataset,
+        cfg_ep1,
+        dataset_name="syn_resume",
+        output_dir=tmp_path,
+        resume=False,
+        folds_to_run=[1],
+        device="cpu",
+        verbose=False,
+    )
+    assert partial_1["is_complete"] is False
+    assert partial_1["completed_folds"] == [1]
+    assert (tmp_path / "metrics_syn_resume_full_engine_partial.json").exists()
+    assert not (tmp_path / "metrics_syn_resume_full_engine.json").exists()
+
+    # Simulate interruption after Epoch 1 of Fold 2 by creating a resume checkpoint
+    ckpt_dir = tmp_path / "checkpoints"
+    comp_fold1 = torch.load(ckpt_dir / "syn_resume_full_engine_fold_1_completed.pt", map_location="cpu", weights_only=False)
+    bb_tmp = GlobalSNNBackbone(n_input_channels=38, reservoir_size=16, ablation_mode="full_engine")
+    opt_tmp = build_optimizer(bb_tmp, cfg_ep1)
+    torch.save(
+        {
+            "fold": 2,
+            "epoch": 1,
+            "model_state_dict": comp_fold1["model_state_dict"],
+            "optimizer_state_dict": opt_tmp.state_dict(),
+            "scheduler_state_dict": None,
+            "stdp_stats": {},
+            "history": comp_fold1["metrics"]["history"],
+            "best_fold_f1": comp_fold1["metrics"]["f1"],
+            "best_fold_state": comp_fold1["model_state_dict"],
+            "best_fold_metrics": comp_fold1["metrics"],
+            "stale_epochs": 0,
+        },
+        ckpt_dir / "syn_resume_full_engine_fold_2_resume.pt",
+    )
+
+    cfg_ep2 = TrainingConfig(
+        reservoir_size=16,
+        ablation_mode="full_engine",
+        stdp_pretrain_epochs=1,
+        max_epochs=2,
+        batch_size=8,
+        n_splits=2,
+        seed=17,
+    )
+    final_rep = run_kfold_experiment(
+        dataset,
+        cfg_ep2,
+        dataset_name="syn_resume",
+        output_dir=tmp_path,
+        resume=True,
+        folds_to_run=[2],
+        device="cpu",
+        verbose=False,
+    )
+    assert final_rep["is_complete"] is True
+    assert final_rep["completed_folds"] == [1, 2]
+    assert len(final_rep["folds"][1]["history"]) == 2
+    assert not (ckpt_dir / "syn_resume_full_engine_fold_2_resume.pt").exists()
+    assert not (tmp_path / "metrics_syn_resume_full_engine_partial.json").exists()
+    assert (tmp_path / "metrics_syn_resume_full_engine.json").exists()
