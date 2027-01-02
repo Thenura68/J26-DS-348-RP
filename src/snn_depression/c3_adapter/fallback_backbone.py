@@ -184,6 +184,34 @@ class STDPFallbackBackbone(FeatureBackbone):
         Returns ``self``.
         """
         check_spike_train(spikes, n_channels=self.n_input_channels)
+        self._check_can_fit(epochs, batch_size)
+        n_windows, n_steps, _ = spikes.shape
+        return self._fit_loop(n_windows, n_steps, lambda idx: spikes[idx], epochs, batch_size)
+
+    @torch.no_grad()
+    def stdp_fit_store(
+        self, store, epochs: int = 1, batch_size: int = 32
+    ) -> "STDPFallbackBackbone":
+        """``stdp_fit`` on a compact window store (C1→C3 decision a). Deliberately NO labels.
+
+        ``store`` is a ``real_data.SpikeWindowStore``: windows kept as uint8 [N, T, C_spk] (4×
+        smaller than float32; one fold's training subjects are ≈ 0.8 GB instead of ≈ 3.1 GB) and
+        turned into float32 one batch at a time by ``store.batch(idx)``. Everything else is the
+        same loop as ``stdp_fit`` (same shuffle generator, same batches, same updates), so on the
+        same windows both give bit-identical weights, thresholds and ``fit_history`` (tested).
+        The store's spikes were checked against the contract when each subject was loaded.
+        """
+        if store.n_channels != self.n_input_channels:
+            raise ContractError(
+                f"spike_train: backbone built for {self.n_input_channels} channels, "
+                f"store has {store.n_channels}"
+            )
+        if store.n_windows < 1 or store.n_steps < 1:
+            raise ValueError(f"empty store: {store.n_windows} windows of {store.n_steps} steps")
+        self._check_can_fit(epochs, batch_size)
+        return self._fit_loop(store.n_windows, store.n_steps, store.batch, epochs, batch_size)
+
+    def _check_can_fit(self, epochs: int, batch_size: int) -> None:
         if not self.training:
             # freeze() puts the module in eval mode. Refusing here makes "fit, then freeze" the
             # only possible order, so frozen weights can never be changed by accident.
@@ -193,14 +221,21 @@ class STDPFallbackBackbone(FeatureBackbone):
         if epochs < 1 or batch_size < 1:
             raise ValueError("epochs and batch_size must be ≥ 1")
 
-        n_windows, n_steps, _ = spikes.shape
+    def _fit_loop(
+        self, n_windows: int, n_steps: int, get_batch, epochs: int, batch_size: int
+    ) -> "STDPFallbackBackbone":
+        """The STDP epochs shared by ``stdp_fit`` and ``stdp_fit_store``.
+
+        ``get_batch(idx)`` returns the float32 spikes [len(idx), T, C_spk] of the windows ``idx``;
+        it is the only thing that differs between a tensor and a store, so both fits are identical.
+        """
         shuffle_gen = torch.Generator().manual_seed(self.seed)
         for epoch in range(1, epochs + 1):
             weight_before = self.weight.detach().clone()
             spike_total = torch.zeros(self.out_features)
             order = torch.randperm(n_windows, generator=shuffle_gen)
             for start in range(0, n_windows, batch_size):
-                out = self._simulate(spikes[order[start : start + batch_size]], learn=True)
+                out = self._simulate(get_batch(order[start : start + batch_size]), learn=True)
                 self._intrinsic_plasticity(out.mean(dim=(0, 1)))
                 spike_total += out.sum(dim=(0, 1))
 

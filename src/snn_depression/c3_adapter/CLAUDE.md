@@ -9,7 +9,7 @@ Depression Severity Staging".
 **Read `PROGRESS.md` in this folder at the start of every session.** It is the full memory of
 what has been built, decided and measured so far (Milestones 1–3, PP1, frontend, open items).
 Detailed reports are in `reports/` (Milestone 1 report, Milestone 1 manual testing guide,
-Milestone 2 report, Milestone 3 report).
+Milestone 2 report, Milestone 3 report, C1 → C3 integration report).
 
 ## Where I may work
 Only inside this folder, `tests/c3/`, `notebooks/c3/`, `configs/c3_adapter.yaml`,
@@ -42,6 +42,7 @@ The fallback backbone is NOT a runtime switch: it removes the dependency on C2 (
 | 2 | Toy training on synthetic data + 27 tests + script + decisions (a)(b)(c) | ✅ Done |
 | — | Streamlit frontend page for C3 (used at PP1, 23 Oct 2026) | ✅ Done (on `main`; toy backbone only) |
 | 3 | `STDPFallbackBackbone` (unsupervised STDP + LIF) + feature health + backbone comparison + 31 tests | ✅ Done (20 Dec 2026) |
+| — | C1 → C3 integration: real C1 spikes → fallback → untrained adapter (smoke test) + 23 tests | ✅ Done (31 Dec 2026); near-duplicate features on real EEG still to fix |
 | 4 | Population training + **label-free** patient calibration (`calibration.py`) | ⏳ Next |
 | 5 | Encrypted float16 profile export/import (`profile_io.py`) | ⏳ |
 | 6 | Profiling script (`scripts/c3_profile.py`): latency, size, trainable ratio | ⏳ |
@@ -53,14 +54,16 @@ The fallback backbone is NOT a runtime switch: it removes the dependency on C2 (
 | `adapter.py` | `PersonalSNNAdapter` (fc1 256→64 → LIF(64) → fc2 64→3 → LIF(3)), `from_config`, `forward`, `predict`, `_simulate`, `constrain_parameters`; module function `decide` | Done |
 | `synthetic.py` | `SyntheticDataset`, `make_synthetic_dataset`, `subject_train_test_split`, `ToyBackbone` | Done |
 | `training.py` | `make_loss`, `build_optimizer`, `check_optimizer_excludes`, `min_threshold`, `compute_features`, `evaluate`, `train_adapter` | Done |
-| `fallback_backbone.py` | `STDPFallbackBackbone`: `from_config`, `stdp_fit` (no labels), `extract`, `_simulate`, `_k_winners`, `_normalise_weights`, `_intrinsic_plasticity` | Done (M3) |
+| `fallback_backbone.py` | `STDPFallbackBackbone`: `from_config`, `stdp_fit` (no labels), `stdp_fit_store` (same loop on a uint8 store), `_fit_loop`, `extract`, `_simulate`, `_k_winners`, `_normalise_weights`, `_intrinsic_plasticity` | Done (M3 + integration) |
 | `feature_health.py` | `feature_health` (no labels), `linear_probe`, `subject_probe` (labels/IDs only to evaluate) | Done (M3) |
-| `experiment.py` | `make_toy_split`, `build_backbone` (fits on training spikes only, freezes), `run_toy_experiment` | Done (M3) |
+| `real_data.py` | Over C1's `load_exported_spikes`: `RealSpikeData` (manifests, folds, checks, `load`), `Fold` (training labels only; `training_spikes`, `training_labels`, `held_out`), `HeldOutSubject` (no label), `SpikeWindowStore` (uint8) | Done (integration) |
+| `experiment.py` | `make_toy_split`, `build_backbone` (fits on training spikes only, freezes), `run_toy_experiment`; real data: `extract_features`, `fit_fallback_on_store`, `select_smoke_subjects`, `check_health`, `run_real_smoke` | Done (M3 + integration) |
 | `calibration.py` | `calibrate` | Stub (M4) |
 | `profile_io.py` | `save_profile`, `load_profile` | Stub (M5) |
 | `../../scripts/c3_toy_train.py` | CLI toy run, `--backbone {toy,fallback}`, `--data-seed` | Done |
 | `../../scripts/c3_compare_backbones.py` | Toy vs fallback on the 5 M2 seed pairs | Done (M3) |
-| `tests/c3/` | conftest + test_adapter (27) + test_synthetic (8) + test_decision (8) + test_training (11) + test_fallback_backbone (31) | 85 pass |
+| `../../scripts/c3_real_smoke.py` | Real C1 spikes: 3 subjects → fallback → untrained adapter; health PASS/FAIL, time, memory | Done (integration) |
+| `tests/c3/` | conftest + test_adapter (27) + test_synthetic (8) + test_decision (8) + test_training (11) + test_fallback_backbone (31) + test_real_data (23) | 108 pass |
 
 ## Fixed design decisions (do not change without asking me)
 - Per-neuron learnable β (init 0.9) and V_th (init 1.0); snnTorch `Leaky`, atan surrogate,
@@ -79,6 +82,11 @@ The fallback backbone is NOT a runtime switch: it removes the dependency on C2 (
   hard bounds [0, 1] + L1 normalisation; intrinsic plasticity to 16/256 (floor 0.1), frozen after
   fit; binary output spikes, T' = T; dt 4 ms, τ_pre/post 20 ms, τ_mem 40 ms, 3 fit epochs.
 - The fallback is fitted ONLY on training subjects' spikes (`experiment.build_backbone`), then frozen.
+- Real data (integration decisions a–e): C3 reads C1's exports only through
+  `handover.load_exported_spikes` (via `real_data.RealSpikeData`). Training spikes in a uint8
+  `SpikeWindowStore`; fit with `stdp_fit_store`. Test subjects only as `HeldOutSubject`
+  (calibration = first 20%, label-free; evaluation = last 80%, scoring); a `Fold` never holds a test
+  label. Health limits are reported, not tuned on held-out data.
 
 ## Calibration (Milestone 4) — methodological rule
 MODMA has one PHQ-9 label per subject, so supervised fine-tuning on a patient's first 20% and
@@ -104,18 +112,20 @@ duplicates and a linear probe. Result (synthetic): about the same as ToyBackbone
 ## Commands
 ```bash
 source .venv/bin/activate
-pytest tests/c3                                     # 85 passed (~9–10 s)
-pytest                                              # stops: 2 collection errors in C2/C4 test files
-pytest --continue-on-collection-errors              # 236 passed, 2 errors (20 Dec 2026)
+pytest tests/c3                                     # 108 passed (~10.5 s)
+pytest                                              # stops: 1 collection error (C4 needs shap)
+pytest --continue-on-collection-errors              # 265 passed, 1 error (31 Dec 2026)
 python scripts/c3_toy_train.py                      # toy backbone: 0.792 / 0.787 (~17 s on M1)
 python scripts/c3_toy_train.py --backbone fallback  # STDP fallback: 0.783 / 0.779
 python scripts/c3_compare_backbones.py              # 5 seed pairs × 2 backbones (~3 min)
+python scripts/c3_real_smoke.py                     # real C1 spikes, 3 subjects (~15 s)
 ```
 
 ## Working style
 - Small steps; each ends with passing tests in `tests/c3/` (keep the C3 suite fast, < ~15 s).
-- Synthetic tensors in tests. MODMA is with the team (C1), not yet on the owner's Mac
-  (`SNN_DATA_ROOT` unset).
+- Synthetic tensors (or fake C1-format exports in `tmp_path`) in tests; a test that needs real
+  data is skipped when it is absent. C1's spike exports + manifest + folds are on the owner's Mac
+  since 30 Dec (repo `outputs/` and `data/`, git-ignored; `SNN_DATA_ROOT` unset → repo defaults).
 - Docstrings state tensor shapes; hyper-parameters come from `configs/c3_adapter.yaml`.
 - Explain non-obvious design choices in comments — I must defend this code in the viva.
 - Before coding a milestone: show a plan and surface design decisions as options with pros/cons

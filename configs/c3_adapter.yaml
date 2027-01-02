@@ -74,6 +74,26 @@ fallback_backbone:                # Milestone 3: C3's own unsupervised STDP back
     batch_size: 32                # windows simulated in parallel; STDP updates averaged over them
   seed: 0                         # weight init + window order (the scripts pass the data seed)
 
+real_data:                        # C1 -> C3 integration: C1's exported MODMA spikes (no paths here:
+                                  # C1's loader finds them via common.paths / SNN_*_ROOT)
+  label_key: severity_target      # labels from data/interim/modma_preprocessed/manifest.json
+  feature_batch_size: 32          # windows per backbone / adapter call (only one batch is float32)
+  smoke_test:                     # scripts/c3_real_smoke.py: does C1 -> C3 connect? (no accuracy)
+    repeat: 1                     # subjects come from this fold of folds.json (decision c)
+    fold: 1
+    fit_classes: [0, 1]           # first sorted-ID TRAINING subject of each class -> STDP fit
+    held_out_class: 2             # first sorted-ID TEST subject of this class -> features only
+    stdp_epochs: 1                # unsupervised STDP passes for the smoke test
+    batch_size: 32                # STDP fit batch size (as fallback_backbone.fit.batch_size)
+    seed: 0                       # backbone weight init + window order
+    health_limits:                # the agreed M3 limits; failures are reported, not tuned away
+      silent_max: 0.05
+      duplicate_max: 0.10
+      rate_max: 0.5
+    diagnostic_weight_sum: 4.8    # decision (d): ONE extra fit with each neuron's weights summing
+                                  # to 4.8 = 0.2 x 24 (the M3 synthetic drive); null = no diagnostic
+    output_subdir: real_smoke     # summary.json goes to outputs/c3/real_smoke/ (git-ignored)
+
 export:
   dtype: float16
   encrypt: true                   # AES-256-GCM via the `cryptography` package

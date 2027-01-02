@@ -1,9 +1,10 @@
 # Component 3 — Progress memory (read at the start of every session)
 
-Last updated: 20 December 2026 (Milestone 3 done; out-of-date points from the 18 Dec state check
-fixed). This file replaces the lost Claude Code chat history. It records what was built, decided
-and measured. Full details: `reports/M1_report.md`, `reports/M1_manual_testing_guide.md`,
-`reports/M2_report.md`, `reports/M3_report.md` (+ `M3_report.pdf`). If anything here disagrees
+Last updated: 31 December 2026 (C1 → C3 integration done: real C1 spikes run through the
+fallback backbone and an untrained adapter). This file replaces the lost Claude Code chat history.
+It records what was built, decided and measured. Full details: `reports/M1_report.md`,
+`reports/M1_manual_testing_guide.md`, `reports/M2_report.md`, `reports/M3_report.md`
+(+ `M3_report.pdf`), `reports/C1_C3_integration_report.md`. If anything here disagrees
 with the code, the code
 wins: tell the owner and fix this file.
 
@@ -39,9 +40,11 @@ wins: tell the owner and fix this file.
     evaluation;
   - C3's earlier plan said leave-one-subject-out. **Align M4/M7 with the shared 5-fold** (to agree).
 - **Dataset:** MODMA (Lanzhou University). The team has it: C1 has MODMA preprocessing, the
-  contract quotes real subject counts, and there is a shared `folds.json`. It is **not on the
-  owner's Mac yet** (`data/` holds only README.md; `SNN_DATA_ROOT` not set), so ask C1 for a local
-  copy and the path. C2 also uses MUMTAZ and TDBRAIN.
+  contract quotes real subject counts, and there is a shared `folds.json`. **Since 30 Dec (PR #21)
+  C1's outputs are on the owner's Mac** (git-ignored, `SNN_DATA_ROOT` / `SNN_OUTPUT_ROOT` unset, so
+  the repo defaults are used): 53 spike exports in `outputs/c1/spikes/` (+ `spikes_manifest.json`)
+  and `manifest.json` + `folds.json` in `data/interim/modma_preprocessed/`. No raw or preprocessed
+  EEG `.npy` and no C1 threshold profiles (C3 does not need them). C2 also uses MUMTAZ and TDBRAIN.
 - **C2's real backbone exists:** `c2_global_snn/backbone.py → GlobalSNNBackbone(FeatureBackbone)`,
   returns `[B,T',256]`.
   - C2's test `tests/c2/test_backbone.py::test_c3_adapter_integration` mounts our adapter on it,
@@ -67,7 +70,10 @@ wins: tell the owner and fix this file.
 | 11 Nov | Supervisor meeting on PP1 feedback — **comments not yet recorded here (add them)** |
 | 3 Dec | C2 commit `5b85467` adds `tests/c2/test_trainer.py`, which imports a module that is not in the repo → full `pytest` stops at collection (not C3) |
 | 18 Dec | PROGRESS.md + M1/M2 reports committed (`8716500`); read-only state check |
-| 20 Dec | **Milestone 3** done: `STDPFallbackBackbone` + feature health + backbone comparison + 31 tests |
+| 20 Dec | **Milestone 3** done: `STDPFallbackBackbone` + feature health + backbone comparison + 31 tests; committed by the owner (`965853f`, incl. the M3 PDF) |
+| 25 Dec | C2 commit `1fb16ef` adds `c2_global_snn/trainer.py` → the C2 collection error in full `pytest` is gone |
+| 30 Dec | C1 PR #21 merged (`92e1f4f`; `75e5783` "ready output of c1 to c3"): `handover.load_exported_spikes` + `USAGE_FOR_C2.md` |
+| 31 Dec | **C1 → C3 integration** done: `real_data.py`, `stdp_fit_store`, real smoke test, 23 tests (§5A) |
 
 ## 3. Milestone 1 — the adapter (`adapter.py`)
 **Architecture** (all sizes from `configs/c3_adapter.yaml → adapter`):
@@ -319,6 +325,58 @@ No value was tuned on test results; `ip_rate` 1.0 was set before the first run a
   - fit on train + test.
 - **Results:** `pytest tests/c3` → 85 passed in ~9–10 s.
 
+## 5A. C1 → C3 integration (31 Dec 2026; not a milestone)
+Full report: `reports/C1_C3_integration_report.md`. No adapter trained on real labels, no
+accuracy on real data.
+
+### 5A.1 Files
+- `real_data.py` (new), a thin layer over C1's `handover.load_exported_spikes` (never reads `.npz`
+  itself; C1 imported lazily because it pulls in scipy):
+  - `RealSpikeData(spike_dir=None, preprocessed_dir=None, label_key="severity_target")` reads
+    `manifest.json`, `folds.json` and `spikes_manifest.json`, and checks that they agree (subjects,
+    labels, boundaries, one (T, C_spk, encoder) for all). `load(id)` checks shape, window count,
+    boundary, encoder and 0/1. `subjects_of_class` is for fixed selection rules only.
+  - `Fold`: holds the labels of its TRAINING subjects only. `training_spikes(ids)` → store,
+    `training_labels(ids)`, `held_out(id)` → `HeldOutSubject(subject_id, calibration,
+    evaluation)` with no label. Wrong-side ids raise.
+  - `SpikeWindowStore`: uint8 `[N, T, C]` + a subject id per window; `batch(idx)` → float32.
+- `fallback_backbone.py`: loop moved into `_fit_loop` (same results); new
+  `stdp_fit_store(store, epochs, batch_size)` (no labels).
+- `experiment.py`: `extract_features` (uint8 if binary), `fit_fallback_on_store`,
+  `select_smoke_subjects`, `check_health`, `run_real_smoke`.
+- `configs/c3_adapter.yaml`: new `real_data:` section (label_key, feature_batch_size, smoke_test).
+- `scripts/c3_real_smoke.py` → `outputs/c3/real_smoke/summary.json`.
+- `tests/c3/test_real_data.py`: 23 tests on fake C1-format exports in `tmp_path` + 1 real-data test
+  (skipped when absent).
+
+### 5A.2 Decisions (chosen by the owner on 31 Dec; rows in `docs/decision_log.md`)
+- (a) uint8 window store + batched fit (`stdp_fit_store`, bit-identical to `stdp_fit`).
+- (b) features per batch, uint8 when binary, else float32.
+- (c) fixed fold-consistent rule: repeat 1 fold 1, fit on the first sorted-ID training subject of
+  classes 0 and 1 (02020008, 02010005), hold out the first sorted-ID test subject of class 2
+  (02010002).
+- (d) health limits reported as PASS/FAIL, no tuning; one pre-set diagnostic with weight sum 4.8.
+- (e) names as above.
+
+### 5A.3 Real data facts (pre-flight)
+- 53 subjects, 29 / 16 / 8; T = 500, C_spk = 256 (0–127 UP, 128–255 DOWN), `step_forward`, k 2.0.
+- 106–164 windows per subject (7,555 total); calibration 26–33 windows = 18.5–26.4% of windows.
+- 11.9–37.0 active inputs per step (synthetic 2.8 of 24). The density per channel is the same as
+  synthetic (0.112 vs 0.116); the ≈ 10× stronger current comes from the weight sum 0.2 × C_spk.
+- 25 folds (stratified 5 × 5, seed 42), train 42–43 / test 10–11, no leakage, = `data/splits.py`.
+- Memory: one fold's training spikes 3.1 GB float32 vs 0.77 GB uint8.
+
+### 5A.4 Smoke test results (1 fit epoch, 2 fit subjects, 280 windows)
+- Pipeline connects: shapes `[N, 500, 256]`, contract checks pass, untrained adapter gives
+  `spike_counts [N, 3]` (silent on every window, as on synthetic data before training).
+- Fit 2.7 s; whole script 15.4 s; peak RSS 672 MB.
+- Default backbone: silent 0%, max rate 0.21 (PASS); **near-duplicates 19.1% / 22.7% / 18.4%
+  (seen / held-out cal / held-out eval): FAIL** (limit 10%; synthetic M3: 0%). V_th 0.45–2.41,
+  neuron offset 0.075 vs window variation 0.024; input current ≈ 3.6 × V_th.
+- Diagnostic (weight sum 4.8): rates even (0.05–0.10), V_th 0.87–1.18, but **near-duplicates
+  91–94%**. So the strong current is not the cause; the M3 default stays.
+- M2/M3 unchanged: 0.792 / 0.787, 0.783 / 0.779, compare table 0.692 ± 0.098 / 0.705 ± 0.075.
+
 ## 6. Frontend (after M2)
 - `Frontend/components/c3_adapter/page.py` is committed and merged into `main` (23 Oct).
   - It reproduces the toy script at its defaults (data seed 0, training seed 42, 25 epochs).
@@ -412,7 +470,10 @@ No value was tuned on test results; `ip_rate` 1.0 was set before the first run a
     calibration + a fallback STDP backbone, for depression severity on wearables.
 
 ## 9. Limitations (current)
-- Synthetic data only; M4 not built.
+- Adapter results are synthetic only; real C1 spikes are connected (smoke test) but no adapter is
+  trained on them yet; M4 not built.
+- On real EEG the fallback's features fail the near-duplicate limit (18–23% after 1 epoch on 2
+  subjects; §5A.4). Not tuned yet.
 - Seen/unseen subject gap; results vary with which subjects are held out (2 per class).
 - Trainable ratio < 5% not met by the fallback (0.72 synthetic, ≈ 0.20 on MODMA) or by C2.
 - STDP not fully settled after 3 epochs.
@@ -432,15 +493,22 @@ No value was tuned on test results; `ip_rate` 1.0 was set before the first run a
 - [ ] Raise the trainable-ratio problem (§5.4) with the supervisor and team: resize, or redefine
   the < 5% target.
 - [ ] Shared PR: Boundary 4 wording for `predict()` / silent flag (C4 + UI).
-- [ ] Get MODMA locally from C1 (set `SNN_DATA_ROOT`); then run the fallback on real C1 spikes.
-- [ ] Tell C2 (Wickramaarachchi) and C4 (Edirisinghe): full `pytest` stops at collection.
-  - `tests/c2/test_trainer.py` imports the missing `c2_global_snn.trainer`;
-  - `tests/c4/test_baseline.py` needs `shap` (not in requirements.txt).
-  - Not C3 files — don't edit them.
+- [x] Get C1's real spikes locally and run the fallback on them (31 Dec, §5A).
+- [ ] **Fix the near-duplicate neurons on real EEG before M4**, judged on training subjects only
+  (options in `reports/C1_C3_integration_report.md` §9: full training set + 3 epochs, larger
+  `ip_rate`, `threshold_init`, smaller k, linear probe on training subjects).
+- [ ] Ask C1 (Rathnayake): signal-integrity score location (`outputs/c1/fidelity/` not here, not in
+  the exports); why calibration is 18.5–26.4% of windows (20% of time before artifact rejection?);
+  is T = 500 final?
+- [ ] Tell C4 (Edirisinghe): full `pytest` stops at collection: `tests/c4/test_baseline.py` needs
+  `shap` (not in requirements.txt). The C2 error is gone since `1fb16ef`. Not a C3 file — don't
+  edit it.
+- [ ] `docs/decision_log.md` lists three 2026-10-09 rows twice (tidy up via the team).
 - [ ] Decide the number of STDP fit epochs with a training-subjects-only criterion.
 - [ ] Fix old class wording in `adapter.py` docstrings ("mild") and in the root CLAUDE.md
   (shared file → via the team).
-- [ ] `START_NEW_SESSION_PROMPT.md` (untracked, repo root): don't commit it there.
+- [ ] `START_NEW_SESSION_PROMPT.md` (repo root) was committed in `965853f` although this file said
+  not to; the owner decides whether to remove it from git (`git rm --cached`).
 - [ ] Proposal inconsistencies to fix in the final report:
   - accuracy target 85% vs 88%;
   - adaptation < 30 s vs < 2 min;
@@ -462,10 +530,11 @@ No value was tuned on test results; `ip_rate` 1.0 was set before the first run a
 ## 11. Commands and current state
 ```bash
 source .venv/bin/activate
-pytest tests/c3                                     # 85 passed (~9–10 s)
-pytest                                              # stops: 2 collection errors in C2/C4 test files
-pytest --continue-on-collection-errors              # 236 passed, 2 errors (20 Dec)
+pytest tests/c3                                     # 108 passed (~10.5 s)
+pytest                                              # stops: 1 collection error (C4 needs shap)
+pytest --continue-on-collection-errors              # 265 passed, 1 error (31 Dec)
 python scripts/c3_toy_train.py                      # toy: 0.792 / 0.787 (M2 run, unchanged)
 python scripts/c3_toy_train.py --backbone fallback  # fallback: 0.783 / 0.779
 python scripts/c3_compare_backbones.py              # 5 seed pairs × 2 backbones (~3 min)
+python scripts/c3_real_smoke.py                     # real C1 spikes, 3 subjects (~15 s)
 ```
