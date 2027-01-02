@@ -108,9 +108,20 @@ def main() -> None:
         cache=not args.no_cache,
         seed=base_cfg.seed,
     )
+    sample_sid = dataset["subjects"][0]
+    sample_dtype = dataset["all_spikes"][sample_sid].dtype
+    rss_msg = ""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                rss_kb = int(line.split()[1])
+                rss_msg = f" | rss={rss_kb / 1024:.0f} MB"
+                break
+    except OSError:
+        pass
     print(
         f"[C2] Loaded {len(dataset['subjects'])} subjects | "
-        f"spike_channels={dataset.get('spike_channels')} | loss={base_cfg.loss_type}"
+        f"spike_channels={dataset.get('spike_channels')} | dtype={sample_dtype}{rss_msg} | loss={base_cfg.loss_type}"
     )
 
     folds_to_run = _parse_folds_arg(args.folds)

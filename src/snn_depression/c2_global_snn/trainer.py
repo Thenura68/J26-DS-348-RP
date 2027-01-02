@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import math
 import random
@@ -575,7 +576,7 @@ def _build_modma_binary_dataset(
         all_spikes_dict: dict[str, Tensor] = {}
         channel_names: list[str] = []
 
-        for sid in subject_ids:
+        for idx_s, sid in enumerate(subject_ids, start=1):
             rec = load_modma_subject(sid)
             # Drop Cz reference row (row 129) and apply Common Average Reference (CAR)
             eeg_128 = rereference(rec.eeg[:128, :], method="average")
@@ -628,6 +629,9 @@ def _build_modma_binary_dataset(
             cal_spikes_dict[sid] = all_spk[:n_cal]
             eval_spikes_dict[sid] = all_spk[n_cal:]
             all_spikes_dict[sid] = all_spk
+            del rec, eeg_128, filtered, cal_data, eval_data, cal_win, eval_win, cal_kept, eval_kept, cal_spk, eval_spk
+            if idx_s % 8 == 0:
+                gc.collect()
     finally:
         modma_data.DATA_ROOT = prev_data_root
 
@@ -693,6 +697,7 @@ def load_binary_spike_dataset(
 
     if cache and max_subjects is None:
         _save_cache_safely(ds, cache_file)
+    gc.collect()
     return ds
 
 
@@ -936,6 +941,11 @@ def run_kfold_experiment(
             if best_fold_f1 > best_overall_f1:
                 best_overall_f1 = best_fold_f1
                 best_overall_state = best_fold_state
+
+        del x_train, y_train, x_test, y_test, backbone, optimizer, scheduler
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
     summary_keys = (
         "acc",
